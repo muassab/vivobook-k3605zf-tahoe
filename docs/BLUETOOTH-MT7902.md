@@ -112,10 +112,12 @@ sudo tools/install-bt-hid-watchdog.sh --uninstall  # remove
 ```
 
 A cada 2 s o watchdog procura um `IOHIDUserDevice` com o `DeviceAddress` do
-mouse. Se o link está up (via `blueutil` como usuário; `system_profiler` como
-root) e o nó não existe por 3 checagens (mínimo de 10 s de link), ele roda
-`launchctl kickstart -k system/com.apple.bluetoothd`. Cooldown de 90 s e
-máximo de 5 restarts por hora.
+mouse (resolvido pelo nome em `blueutil --paired`/`system_profiler`, porque o
+endereço muda ao reparear). Se o link está up e o nó não existe por 3
+checagens (mínimo de 10 s de link), ele roda
+`launchctl kickstart -k system/com.apple.bluetoothd`. Se o nó existe mas
+nenhum tráfego ATT chega em 30 s após a reconexão, ele também reinicia.
+Cooldown de 90 s e máximo de 5 restarts por hora.
 
 Log: `/var/log/bt-hid-watchdog.log`.
 
