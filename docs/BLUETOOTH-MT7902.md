@@ -33,8 +33,8 @@ Sequência observada:
 2. O mouse dorme/desconecta (`LE Link disconnected ... reason 708`).
 3. Reconecta: link sobe, `HID Service detected`, `Subscribing to updates of
    characteristic handle 0x003b` — mas **nenhum report chega**.
-4. Só um reboot (recarrega o firmware) restaura. Toggle de Bluetooth,
-   `blueutil -p 0/1` e reconexão não resolvem.
+4. Um restart do `bluetoothd` (ou reboot) restaura. Toggle de Bluetooth e
+   `blueutil -p 0/1` não resolvem.
 
 Evidência:
 
@@ -45,10 +45,22 @@ ioreg AppleUserHIDEventService -> LastActivityTimestamp não muda
 ioreg IOHIDInterface -> ReportAvailableCalls = 0
 ```
 
-Causa provável: o firmware MediaTek não envia `LE PHY Update Complete` /
-`LE Data Length Change`, e o `bluetoothd` do Tahoe espera esses eventos antes
-de concluir o HID over GATT. Mesmo problema relatado para Intel
-(`IntelBluetoothFirmware` PR #446) e MediaTek (`SimpleMtkBtFw` issue #2).
+Causa confirmada nos logs (2026-11-22): no primeiro connect o `bluetoothd` lê
+o HID Report Map (`value handle 0x0033`); depois da reconexão ele **pula essa
+leitura** e só marca `IsLEKeyboard`, então o HIDShim cria apenas o nó de
+teclado. Reiniciar o `bluetoothd` zera esse cache e a leitura de `0x0033`
+acontece de novo.
+
+```
+17:45:14  Reading value for characteristic value handle 0x0033 ...
+18:05:51  Finding all descriptors for characteristic handle 0x0032   (sem read)
+18:06:19  Reading value for characteristic value handle 0x0033 ...  (após restart)
+```
+
+É cache GATT/HID do `bluetoothd`, não o firmware. O pacote Windows DCH
+`Bluetooth_DCH_MediaTek_Z_V1.1043.2.545_44136_1` traz
+`BT_RAM_CODE_MT7902_1_1_hdr.bin` build `20250630180943`, mais antigo que o da
+EFI (`20250826211444`), então não há firmware novo para trocar.
 
 ## Versões — não atualize o Bluetooth
 
@@ -89,6 +101,26 @@ sem HID; `launchctl kickstart -k system/com.apple.bluetoothd` recriou o
 O script pede senha de admin (diálogo do macOS). Não recarrega firmware: o
 estado quebrado está no `bluetoothd`, não no chip — por isso o toggle de
 Bluetooth não resolve, mas o restart do daemon sim.
+
+## Watchdog (recuperação automática)
+
+`tools/bt-hid-watchdog.sh` + LaunchDaemon `com.tiriba.bt-hid-watchdog`.
+
+```sh
+sudo tools/install-bt-hid-watchdog.sh              # instala
+sudo tools/install-bt-hid-watchdog.sh --uninstall  # remove
+```
+
+A cada 2 s o watchdog procura um `IOHIDUserDevice` com o `DeviceAddress` do
+mouse. Se o link está up (via `blueutil` como usuário; `system_profiler` como
+root) e o nó não existe por 3 checagens (mínimo de 10 s de link), ele roda
+`launchctl kickstart -k system/com.apple.bluetoothd`. Cooldown de 90 s e
+máximo de 5 restarts por hora.
+
+Log: `/var/log/bt-hid-watchdog.log`.
+
+Validado em 2026-11-22: restart forçado trocou o PID do `bluetoothd`
+(3054 → 68571), o mouse reconectou e o `IOHIDUserDevice` voltou.
 
 ## Workaround
 

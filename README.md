@@ -43,8 +43,9 @@ macOS  26.7.3 (Tahoe)  OpenCore 1.0.8
 - **The dGPU drives no display**: the internal panel and HDMI are wired to the
   iGPU, with no mux. The RTX 2050 is useful for Metal compute only.
 - **BLE HID (Bluetooth mouse/keyboard)**: after the first reconnect the link
-  comes up and GATT subscribes, but no HID reports arrive; only a reboot
-  restores it. Use the mouse's 2.4 GHz dongle or a Broadcom USB dongle.
+  comes up and GATT subscribes, but `bluetoothd` skips the HID Report Map read
+  and no mouse node is created. `tools/bt-recover.sh` restarts `bluetoothd` by
+  hand; `tools/bt-hid-watchdog.sh` (LaunchDaemon) does it automatically.
   See `docs/BLUETOOTH-MT7902.md`.
 - USB-C 3.0 not validated.
 
@@ -57,7 +58,7 @@ EFI/OC/Kexts/           kexts (see list below)
 EFI/OC/Drivers/         OpenRuntime, OpenHfsPlus, OpenCanopy, ResetNvramEntry
 EFI/OC/OpenCore.efi     OpenCore 1.0.8 (REL-108-2026-09-27)
 patches/                source patches (AsusSMC keyboard backlight)
-tools/                  maintenance scripts (backup, sync, rollback, boot-args)
+tools/                  maintenance scripts (backup, sync, rollback, boot-args, BLE HID watchdog)
 tools/asuskeys/         F-row daemon, asusbl CLI, backlight hook
 docs/                   plans and reports for this machine
 ```
@@ -95,7 +96,8 @@ Keep `AirportMtkBt` **2.2.1**: 2.2.2 dropped the MT7902 firmware and the
 `13D3:3579` personality, so updating the Bluetooth kexts alone disables the
 radio. BLE HID (mouse/keyboard) stops delivering reports after the first
 reconnect; `tools/bt-recover.sh` restarts `bluetoothd` and brings it back
-without a reboot. Permanent workaround: a 2.4 GHz dongle. Details and
+without a reboot, and `tools/bt-hid-watchdog.sh` runs that recovery
+automatically. Permanent workaround: a 2.4 GHz dongle. Details and
 evidence: `docs/BLUETOOTH-MT7902.md`.
 
 ## Boot arguments
