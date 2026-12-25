@@ -22,42 +22,57 @@ Controlador: MediaTek MT7902, USB `13D3:3579`, transporte USB.
 Sem elas o `bluetoothd` trata o MT7902 como módulo interno Broadcom e envia
 comandos que o chip não entende.
 
-## O que não funciona
+## Mouse BLE mudo após reconectar (causa e correção, 2026-12-24)
 
-**BLE HID (mouse/teclado BLE) para de entregar reports depois da primeira
-reconexão.**
+Sintoma: o mouse Attack Shark X6 (BLE, `045E:0040`) conecta, aparece como
+conectado, mas não move o cursor. Acontecia ao desligar/ligar ou trocar de
+canal, e às vezes já na primeira conexão do boot.
 
-Sequência observada:
+Ao conectar, o mouse envia pedidos L2CAP *Connection Parameter Update Request*
+(7,5 a 10 ms, latência 25 a 34, timeout 6 s). O `bluetoothd` recusa esses
+pedidos quando já marcou o aparelho como HID (`don't allow LE
+Connection(default) Parameter Override by Peer`) ou quando a latência passa de
+30. Se todos forem recusados desde que o mouse foi ligado, ele não envia
+movimento. Se um for aceito, envia.
 
-1. Boot. O mouse BLE conecta e funciona.
-2. O mouse dorme/desconecta (`LE Link disconnected ... reason 708`).
-3. Reconecta: link sobe, `HID Service detected`, `Subscribing to updates of
-   characteristic handle 0x003b` — mas **nenhum report chega**.
-4. Um restart do `bluetoothd` (ou reboot) restaura. Toggle de Bluetooth e
-   `blueutil -p 0/1` não resolvem.
+Era uma corrida: quando a identificação como HID demorava, um pedido passava e
+o mouse funcionava. É a explicação provável para ele "voltar" depois de um
+reboot ou de uma passagem pelo 2.4 GHz.
 
-Evidência:
+| Captura (`~/mtk/bluetooth/captures/`) | Respostas | Mouse |
+|---|---|---|
+| `20261224-230832` (boot) | 2 recusas, depois 1 aceito | funcionou |
+| `20261224-230954-muda` (desligar/ligar) | 8 recusas | mudo |
+| `20261224-231050-voltou-24ghz` | 2 recusas, depois 1 aceito | funcionou |
+| `20261224-231838-diag2` (com a correção) | 10 recusas trocadas por aceito | funcionou em 5 de 5 conexões |
+| `20261224-233106-final1` (versão final) | 4 recusas trocadas por aceito | funcionou em 2 de 2 conexões |
 
-```
-bluetoothd: addScanFilterByUUID failed 0x1812     (loop ~20 s)
-bluetoothd: Device <private> does not have _HID_SERVICE_
-ioreg AppleUserHIDEventService -> LastActivityTimestamp não muda
-ioreg IOHIDInterface -> ReportAvailableCalls = 0
-```
+Correção no `AirportMtkBtPatcher`: a resposta L2CAP `0x13` com resultado 1
+(recusado), sempre um pacote bulk OUT de 14 bytes, sai para o controlador com
+resultado 0 (aceito). `sysctl debug.mtkbt.connack` liga (1, padrão) ou desliga
+(0) sem reboot. O contador `ack=` em `MtkBtPatch` mostra quantas foram
+trocadas. O evento PHY falso também passou de 2M para 1M, porque o mouse não
+anuncia 2M; isso sozinho não resolvia.
 
-Causa confirmada nos logs (2026-11-22): no primeiro connect o `bluetoothd` lê
-o HID Report Map (`value handle 0x0033`); depois da reconexão ele **pula essa
-leitura** e só marca `IsLEKeyboard`, então o HIDShim cria apenas o nó de
-teclado. Reiniciar o `bluetoothd` zera esse cache e a leitura de `0x0033`
-acontece de novo.
+Limites do que foi medido: o controle com `connack=0` no mesmo kext não foi
+feito, e só o X6 foi testado. O macOS não sabe que a resposta foi trocada e
+continua usando os parâmetros dele (15 ms).
 
-```
-17:45:14  Reading value for characteristic value handle 0x0033 ...
-18:05:51  Finding all descriptors for characteristic handle 0x0032   (sem read)
-18:06:19  Reading value for characteristic value handle 0x0033 ...  (após restart)
-```
+O kext em `EFI/OC/Kexts` já é a versão corrigida (`MtkBtPatchBuild` = `final1`).
+Fonte: `patches/AirportMtkBtPatcher-2.2.1-k3605zf.patch`, sobre o commit
+`3526eb7` de `Arxusion/AirportMtkWlan`; compila com
+`bluetooth/build-bt-patcher-final.sh`. As capturas e o instalador
+(`efi-teste.sh`) ficam só na máquina, em `~/mtk/bluetooth/`.
 
-É cache GATT/HID do `bluetoothd`, não o firmware. O pacote Windows DCH
+### Diagnóstico anterior (2026-11-22), descartado
+
+As notas de novembro culpavam o cache GATT/HID do `bluetoothd`, que pularia a
+leitura do Report Map (`0x0033`). Em 2026-12-24 o mouse ficou mudo mesmo com o
+`0x0033` lido e todas as notificações assinadas.
+
+### Firmware
+
+O pacote Windows DCH
 `Bluetooth_DCH_MediaTek_Z_V1.1043.2.545_44136_1` traz
 `BT_RAM_CODE_MT7902_1_1_hdr.bin` build `20250630180943`, mais antigo que o da
 EFI (`20250826211444`), então não há firmware novo para trocar.
@@ -86,61 +101,34 @@ conectaram, mas:
 Resultado pior que o estado original. Revertido. Não repita sem uma correção
 real no fluxo WMT/firmware.
 
-## Recuperação sem reboot (verificado)
+## Recuperação sem reboot (paliativo, anterior à correção)
 
-Reiniciar o `bluetoothd` recria o HID shim e o mouse volta a entregar reports:
+`tools/bt-recover.sh` reinicia o `bluetoothd` (pede senha de admin). Isso só
+refaz a conexão e a corrida descrita acima: em 2026-11-22 o mouse voltou, em
+2026-12-24 reconectou e continuou mudo.
 
-```sh
-tools/bt-recover.sh
-```
+## Watchdog (removido em 2026-12-24)
 
-Medido em 2026-11-22: queda às 18:04:54 (`reason 719`), reconexão às 18:05:51
-sem HID; `launchctl kickstart -k system/com.apple.bluetoothd` recriou o
-`IOHIDUserDevice` e o contador foi de 141 para 421 eventos.
+O `bt-hid-watchdog` reiniciava o `bluetoothd` quando o mouse ficava sem
+tráfego. Com a correção no kext ele perdeu a função, e em 2026-12-24 às
+23:10:41 reiniciou o `bluetoothd` com o mouse funcionando, só porque estava
+parado. Os arquivos continuam no histórico do git (`1d1e0f1`).
 
-O script pede senha de admin (diálogo do macOS). Não recarrega firmware: o
-estado quebrado está no `bluetoothd`, não no chip — por isso o toggle de
-Bluetooth não resolve, mas o restart do daemon sim.
+## Alternativa sem o patch
 
-## Watchdog (recuperação automática)
-
-`tools/bt-hid-watchdog.sh` + LaunchDaemon `com.tiriba.bt-hid-watchdog`.
-
-```sh
-sudo tools/install-bt-hid-watchdog.sh              # instala
-sudo tools/install-bt-hid-watchdog.sh --uninstall  # remove
-```
-
-A cada 2 s o watchdog procura um `IOHIDUserDevice` com o `DeviceAddress` do
-mouse (resolvido pelo nome em `blueutil --paired`/`system_profiler`, porque o
-endereço muda ao reparear). Se o link está up e o nó não existe por 3
-checagens (mínimo de 10 s de link), ele roda
-`launchctl kickstart -k system/com.apple.bluetoothd`. Se o nó existe mas
-nenhum tráfego ATT chega em 30 s após a reconexão, ele também reinicia.
-Cooldown de 90 s e máximo de 5 restarts por hora.
-
-Log: `/var/log/bt-hid-watchdog.log`.
-
-Validado em 2026-11-22: restart forçado trocou o PID do `bluetoothd`
-(3054 → 68571), o mouse reconectou e o `IOHIDUserDevice` voltou.
-
-## Workaround
-
-- **Mouse**: use o receptor 2.4 GHz (dongle USB). Zero kext, imune ao bug.
-- **Alternativa**: dongle USB Bluetooth com chipset Broadcom BCM20702
-  (suporte nativo no macOS, sem kext).
-- Teclado e áudio Bluetooth continuam utilizáveis.
+Receptor 2.4 GHz do mouse (dongle USB), que não passa pelo Bluetooth.
 
 ## Verificação
 
 ```sh
 system_profiler SPBluetoothDataType | head -12
 ioreg -rc AirportMtkBtFw -l -w0 | grep '"fw_name"'
-ioreg -c AppleUserHIDEventService -r -l -w0 | grep -A2 'X6 Mouse1'
+ioreg -c AppleUserHIDEventService -r -l -w0 | grep -A2 'X6 Mouse'
 ```
 
 Se `fw_name` não for `BT_RAM_CODE_MT7902_1_1_hdr.bin`, o kext errado está na
-EFI. Se `LastActivityTimestamp` não muda com o mouse em uso, é o bug acima.
+EFI. Se `LastActivityTimestamp` não muda com o mouse em uso, confira `ack=` e
+`MtkBtPatchBuild` com `ioreg -r -c IOUSBHostDevice -l -w0 | grep MtkBtPatch`.
 
 ## Referências
 

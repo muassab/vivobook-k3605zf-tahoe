@@ -29,7 +29,7 @@ macOS  26.7.3 (Tahoe)  OpenCore 1.0.8
 - Keyboard backlight: `F7` and `Fn+F7` cycle off → 1 → 2 → 3 → off
   (patched AsusSMC + `SSDT-ATKH` + `tools/asuskeys`, see `docs/BACKLIGHT.md`)
 - MediaTek MT7902 Wi-Fi and Bluetooth classic with the kexts in this
-  repository (BLE HID has a known limit, see below)
+  repository, plus the Attack Shark X6 BLE mouse (patched kext, see below)
 - NVIDIA RTX 2050 with Metal 4 and compute (NullMoth 3.0 driver, outside the EFI)
 
 ## What does not work (known limits)
@@ -42,11 +42,6 @@ macOS  26.7.3 (Tahoe)  OpenCore 1.0.8
   USB-C is USB 3.2 Gen 1 + PD only) and the monitor only reaches 165 Hz over DP.
 - **The dGPU drives no display**: the internal panel and HDMI are wired to the
   iGPU, with no mux. The RTX 2050 is useful for Metal compute only.
-- **BLE HID (Bluetooth mouse/keyboard)**: after the first reconnect the link
-  comes up and GATT subscribes, but `bluetoothd` skips the HID Report Map read
-  and no mouse node is created. `tools/bt-recover.sh` restarts `bluetoothd` by
-  hand; `tools/bt-hid-watchdog.sh` (LaunchDaemon) does it automatically.
-  See `docs/BLUETOOTH-MT7902.md`.
 - USB-C 3.0 not validated.
 
 ## Layout
@@ -57,8 +52,8 @@ EFI/OC/ACPI/            SSDTs (PLUG-ALT, EC-USBX, PNLF, USB-Reset, MCHC, SBUS, H
 EFI/OC/Kexts/           kexts (see list below)
 EFI/OC/Drivers/         OpenRuntime, OpenHfsPlus, OpenCanopy, ResetNvramEntry
 EFI/OC/OpenCore.efi     OpenCore 1.0.8 (REL-108-2026-09-27)
-patches/                source patches (AsusSMC keyboard backlight)
-tools/                  maintenance scripts (backup, sync, rollback, boot-args, BLE HID watchdog)
+patches/                source patches (AsusSMC keyboard backlight, AirportMtkBtPatcher BLE mouse)
+tools/                  maintenance scripts (backup, sync, rollback, boot-args)
 tools/asuskeys/         F-row daemon, asusbl CLI, backlight hook
 docs/                   plans and reports for this machine
 ```
@@ -94,11 +89,12 @@ Full write-up, build and rollback: `docs/BACKLIGHT.md`.
 
 Keep `AirportMtkBt` **2.2.1**: 2.2.2 dropped the MT7902 firmware and the
 `13D3:3579` personality, so updating the Bluetooth kexts alone disables the
-radio. BLE HID (mouse/keyboard) stops delivering reports after the first
-reconnect; `tools/bt-recover.sh` restarts `bluetoothd` and brings it back
-without a reboot, and `tools/bt-hid-watchdog.sh` runs that recovery
-automatically. Permanent workaround: a 2.4 GHz dongle. Details and
-evidence: `docs/BLUETOOTH-MT7902.md`.
+radio. The `AirportMtkBtPatcher` here is patched: macOS rejects the connection
+parameter requests of the Attack Shark X6 BLE mouse, which then sends no
+movement after a reconnect; the kext turns that rejection into an acceptance
+(`sysctl debug.mtkbt.connack`, default 1). Only the X6 was tested. Source:
+`patches/AirportMtkBtPatcher-2.2.1-k3605zf.patch`. Details and evidence:
+`docs/BLUETOOTH-MT7902.md`.
 
 ## Boot arguments
 

@@ -1,0 +1,2536 @@
+diff --git a/bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.cpp b/bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.cpp
+index 1075db9..a03fb43 100644
+--- a/bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.cpp
++++ b/bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.cpp
+@@ -17,11 +17,61 @@
+ #include <Headers/kern_util.hpp>
+ #include <Headers/plugin_start.hpp>
+ 
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/sysctl.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
++
+ #include "AirportMtkBtPatcher.hpp"
++#include "ConnAck.hpp"
++
++// MTKBT_DIAG=1: diagnostic build (HCI/ATT trace ring, debug.mtkbt sysctls, fixed diag behaviour
++// unchanged). MTKBT_DIAG=0: final build, no trace ring, phy/dup/phyfake fixed to their tested values.
++// build-bt-patcher-diag.sh passes 1, build-bt-patcher-final.sh passes 0.
++#ifndef MTKBT_DIAG
++#define MTKBT_DIAG 0
++#endif
++#if MTKBT_DIAG
++#include "HciTrace.hpp"
++#endif
++
++// Scratch size for reading an ACL IN packet header (stats only in the final build).
++#define ACL_SCRATCH_MAX 24
+ 
+ static CAirportMtkBtPatcher mtkBtPatcher;
+ static CAirportMtkBtPatcher *callbackMtkBtPatcher = nullptr;
+ 
++// Bulk OUT pipe of the MediaTek Bluetooth device (ACL out); traced before submit.
++static void *_hookAclOutPipe = nullptr;
++
++// Diagnostic knobs, exposed under debug.mtkbt (registered by registerDiagSysctls()).
++// phy2m: 0 = fake LE PHY event says 1M/1M (default), 1 = old 2M/2M behaviour.
++// phyfake: 1 = rewrite the extra Read Remote Features completion (default), 0 = pass it through.
++// dup: 1 = send the duplicate LE Read Remote Features (default), 0 = stop sending it.
++#if MTKBT_DIAG
++static int gDiagPhy2m = 0;
++static int gDiagPhyFake = 1;
++static int gDiagDup = 1;
++#else
++static const int gDiagPhy2m = 0;     // final: fake PHY 1M/1M (tested value for this mouse)
++static const int gDiagPhyFake = 1;   // final: rewrite the extra Read Remote Features completion
++static const int gDiagDup = 1;       // final: send the duplicate Read Remote Features command
++#endif
++// connack: 1 = turn macOS's rejected L2CAP Connection Parameter Update Response (14 bytes, OUT) into
++// "accepted" before it reaches the controller (default), 0 = pass it through unchanged.
++static int gDiagConnAck = 1;
++static bool gDiagSysctlRegistered = false;
++
++// HCI/ATT trace ring (HciTrace.hpp). Guarded by gTraceLock with interrupts disabled.
++#if MTKBT_DIAG
++static HciTrace::State gTrace;
++static IOSimpleLock *gTraceLock = nullptr;
++#endif
++
++static void registerDiagSysctls();
++static void unregisterDiagSysctls();
++
+ static const char *bootargOff[] {
+     "-smbtcompatoff"
+ };
+@@ -75,11 +125,23 @@ static KernelPatcher::KextInfo AirportMtkBtPatcher_IOUsbHostInfo {
+ };
+ 
+ bool CAirportMtkBtPatcher::_randomAddressInit = false;
++void *CAirportMtkBtPatcher::_hookPipeInstance = nullptr;
++IOSimpleLock *CAirportMtkBtPatcher::_stateLock = nullptr;
++uint16_t CAirportMtkBtPatcher::_pendingFeatureHandles[kMaxPendingFeatureHandles] = {};
++uint32_t CAirportMtkBtPatcher::_pendingFeatureHandleCount = 0;
+ 
+ bool CAirportMtkBtPatcher::init()
+ {
+     DBGLOG(DRV_NAME, "%s", __PRETTY_FUNCTION__);
+     callbackMtkBtPatcher = this;
++    _stateLock = IOSimpleLockAlloc();
++#if MTKBT_DIAG
++    if (gTraceLock == nullptr) {
++        gTraceLock = IOSimpleLockAlloc();
++        HciTrace::clearState(gTrace);
++    }
++#endif
++    _pendingFeatureHandleCount = 0;
+     if (getKernelVersion() < KernelVersion::Monterey) {
+         lilu.onKextLoadForce(&AirportMtkBtPatcher_IOBluetoothInfo, 1,
+         [](void *user, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+@@ -97,6 +159,24 @@ bool CAirportMtkBtPatcher::init()
+ void CAirportMtkBtPatcher::free()
+ {
+     DBGLOG(DRV_NAME, "%s", __PRETTY_FUNCTION__);
++    // Unregister before the state the handlers use goes away.
++    if (gDiagSysctlRegistered) {
++        unregisterDiagSysctls();
++        gDiagSysctlRegistered = false;
++    }
++    _hookPipeInstance = nullptr;
++    _hookAclOutPipe = nullptr;
++    if (_stateLock != nullptr) {
++        IOSimpleLockFree(_stateLock);
++        _stateLock = nullptr;
++    }
++#if MTKBT_DIAG
++    if (gTraceLock != nullptr) {
++        IOSimpleLockFree(gTraceLock);
++        gTraceLock = nullptr;
++    }
++#endif
++    _pendingFeatureHandleCount = 0;
+ }
+ 
+ void CAirportMtkBtPatcher::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size)
+@@ -136,6 +216,45 @@ void CAirportMtkBtPatcher::processKext(KernelPatcher &patcher, size_t index, mac
+                 SYSLOG(DRV_NAME, "failed to resolve %s, error = %d", hostDeviceRequest.symbol, patcher.getError());
+                 patcher.clearError();
+             }
++
++            KernelPatcher::RouteRequest asyncIORequest {
++            "__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorjP19IOUSBHostCompletionj",
++                newAsyncIO,
++                oldAsyncIO
++            };
++            patcher.routeMultiple(index, &asyncIORequest, 1, address, size);
++            if (patcher.getError() == KernelPatcher::Error::NoError) {
++                SYSLOG(DRV_NAME, "routed %s", asyncIORequest.symbol);
++            } else {
++                SYSLOG(DRV_NAME, "failed to resolve %s, error = %d", asyncIORequest.symbol, patcher.getError());
++                patcher.clearError();
++            }
++
++            // macOS 26 trocou o parametro SuperSpeedEndpointCompanionDescriptor
++            // por ConfigurationDescriptor, entao o nome mangled muda. Tentar o
++            // atual primeiro e o legado depois; sem essa rota o pipe nunca e
++            // marcado e nenhum evento HCI e reescrito.
++            static const char *initPipeSymbols[] {
++                "__ZN13IOUSBHostPipe28initWithDescriptorsAndOwnersEPKN11StandardUSB18EndpointDescriptorEPKNS0_23ConfigurationDescriptorEP22AppleUSBHostControllerP15IOUSBHostDeviceP18IOUSBHostInterfaceht",
++                "__ZN13IOUSBHostPipe28initWithDescriptorsAndOwnersEPKN11StandardUSB18EndpointDescriptorEPKNS0_37SuperSpeedEndpointCompanionDescriptorEP22AppleUSBHostControllerP15IOUSBHostDeviceP18IOUSBHostInterfaceht",
++            };
++            bool initPipeRouted = false;
++            for (size_t i = 0; i < arrsize(initPipeSymbols) && !initPipeRouted; i++) {
++                KernelPatcher::RouteRequest initPipeRequest {
++                    initPipeSymbols[i],
++                    newInitPipe,
++                    oldInitPipe
++                };
++                patcher.routeMultiple(index, &initPipeRequest, 1, address, size);
++                if (patcher.getError() == KernelPatcher::Error::NoError) {
++                    SYSLOG(DRV_NAME, "routed %s", initPipeRequest.symbol);
++                    initPipeRouted = true;
++                } else {
++                    patcher.clearError();
++                }
++            }
++            if (!initPipeRouted)
++                SYSLOG(DRV_NAME, "failed to resolve any initWithDescriptorsAndOwners variant, LE PHY workaround disabled");
+         }
+     }
+ }
+@@ -165,20 +284,234 @@ IOBufferMemoryDescriptor *writeHCIDescriptor = nullptr;
+ #define HCI_OP_RESET                0x0c03
+ #define HCI_OP_LE_SET_SCAN_PARAM    0x200B
+ #define HCI_OP_LE_SET_SCAN_ENABLE   0x200C
++#define HCI_OP_LE_READ_REMOTE_FEATURES 0x2016
++
++static IOUSBHostDevice *_statsDevice = nullptr;
++static void *_hookAclPipe = nullptr;
++static uint32_t _statAclPkts, _statAclBytes, _statAttPkts, _statNtfyPkts;
++static uint32_t _statCmd, _statDupOk, _statDupFail, _statEvt04, _statCC, _statPhy, _statLen, _statMetaN;
++static uint32_t _statConnAck;
++static uint8_t _statMetaEvt[10];
++static uint16_t _statMetaHandle[10];
++
++static void publishStats()
++{
++    if (_statsDevice == nullptr)
++        return;
++    char buf[256];
++    // snprintf returns the length it wanted, so every return is clamped to the room left.
++    int r = snprintf(buf, sizeof(buf), "cmd=%u dup=%u/%u evt04=%u cc=%u phy=%u len=%u acl=%u/%u att=%u ntfy=%u ack=%u meta=",
++                     _statCmd, _statDupOk, _statDupFail, _statEvt04, _statCC, _statPhy, _statLen,
++                     _statAclPkts, _statAclBytes, _statAttPkts, _statNtfyPkts, _statConnAck);
++    if (r < 0)
++        return;
++    size_t n = (size_t)r >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)r;
++    for (uint32_t i = 0; i < _statMetaN && n < sizeof(buf) - 16; i++) {
++        size_t room = sizeof(buf) - n;
++        int m = snprintf(buf + n, room, "%02x:%04x ", _statMetaEvt[i], _statMetaHandle[i]);
++        if (m < 0)
++            break;
++        if ((size_t)m >= room) {
++            n = sizeof(buf) - 1;
++            break;
++        }
++        n += (size_t)m;
++    }
++    buf[n] = '\0';
++    _statsDevice->setProperty("MtkBtPatch", buf);
++}
++
++static void recordEvent(uint8_t evt, uint8_t sub, uint16_t handle)
++{
++    if (_statMetaN < 10) {
++        _statMetaEvt[_statMetaN] = evt;
++        _statMetaHandle[_statMetaN] = (uint16_t)((sub << 8) | (handle & 0xFF));
++        _statMetaN++;
++    } else {
++        for (uint32_t i = 1; i < 10; i++) {
++            _statMetaEvt[i - 1] = _statMetaEvt[i];
++            _statMetaHandle[i - 1] = _statMetaHandle[i];
++        }
++        _statMetaEvt[9] = evt;
++        _statMetaHandle[9] = (uint16_t)((sub << 8) | (handle & 0xFF));
++    }
++}
++
++static bool isMtkBluetoothDevice(const StandardUSB::DeviceDescriptor *deviceDescriptor);
++
++#if MTKBT_DIAG
++static uint64_t traceNowNs()
++{
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++    return ns;
++}
++
++// Records one packet under gTraceLock. buf holds at most 64 bytes; HciTrace copies only what its allow-lists permit.
++static void traceRecord(uint8_t kind, const uint8_t *buf, size_t avail)
++{
++    if (gTraceLock == nullptr || buf == nullptr || avail == 0)
++        return;
++    uint64_t ts = traceNowNs();
++    IOInterruptState state = IOSimpleLockLockDisableInterrupt(gTraceLock);
++    if (kind == HciTrace::KindCmd)
++        HciTrace::recordCommand(gTrace, ts, buf, avail);
++    else if (kind == HciTrace::KindEvt)
++        HciTrace::recordEvents(gTrace, ts, buf, avail);
++    else
++        HciTrace::recordAcl(gTrace, ts, kind, buf, avail);
++    IOSimpleLockUnlockEnableInterrupt(gTraceLock, state);
++}
++
++// Reads at most min(limit, getLength(), 64) bytes from a prepared descriptor.
++static void traceDescriptor(IOMemoryDescriptor *buffer, uint32_t limit, uint8_t kind)
++{
++    uint8_t tmp[64] = {0};
++    IOByteCount len = buffer->getLength();
++    IOByteCount n = len < (IOByteCount)limit ? len : (IOByteCount)limit;
++    if (n > sizeof(tmp))
++        n = sizeof(tmp);
++    IOByteCount got = n > 0 ? buffer->readBytes(0, tmp, n) : 0;
++    traceRecord(kind, tmp, (size_t)got);
++}
++
++// Only class, host-to-device requests sent by a MediaTek Bluetooth device are inspected or changed.
++#endif
++
++static bool isMtkBtClassHostRequest(void *that, const StandardUSB::DeviceRequest &request)
++{
++    if (that == nullptr)
++        return false;
++    if (((request.bmRequestType & kDeviceRequestDirectionMask) >> kDeviceRequestDirectionPhase) != kRequestDirectionOut)
++        return false;
++    if (((request.bmRequestType & kDeviceRequestTypeMask) >> kDeviceRequestTypePhase) != kRequestTypeClass)
++        return false;
++    IOUSBHostDevice *device = OSDynamicCast(IOUSBHostDevice, static_cast<const OSMetaClassBase *>(that));
++    if (device == nullptr)
++        return false;
++    return isMtkBluetoothDevice(device->getDeviceDescriptor());
++}
++
++#if MTKBT_DIAG
++static int sysctlTraceHandler SYSCTL_HANDLER_ARGS;
++static int sysctlTraceClearHandler SYSCTL_HANDLER_ARGS;
++
++// Snapshot under the lock into a buffer allocated beforehand; format and copy out with no lock held.
++static int sysctlTraceHandler SYSCTL_HANDLER_ARGS
++{
++    const size_t lineMax = 112;
++    const size_t outCap = (size_t)HciTrace::RingEntries * lineMax + 256;
++    HciTrace::State *snap = (HciTrace::State *)IOMalloc(sizeof(HciTrace::State));
++    char *out = (char *)IOMalloc(outCap);
++    if (snap == nullptr || out == nullptr) {
++        if (snap != nullptr)
++            IOFree(snap, sizeof(HciTrace::State));
++        if (out != nullptr)
++            IOFree(out, outCap);
++        return ENOMEM;
++    }
++    if (gTraceLock != nullptr) {
++        IOInterruptState state = IOSimpleLockLockDisableInterrupt(gTraceLock);
++        HciTrace::snapshot(gTrace, *snap);
++        IOSimpleLockUnlockEnableInterrupt(gTraceLock, state);
++    } else {
++        HciTrace::clearState(*snap);
++    }
++    size_t n = 0;
++    for (uint32_t i = 0; i < snap->count && n + lineMax < outCap - 64; i++)
++        n += HciTrace::formatEntry(out + n, outCap - n, snap->ring[i]);
++    n += HciTrace::formatTrailer(out + n, outCap - n, snap->dropped, snap->skipped);
++    // out[n] is the NUL written by the trailer. SYSCTL_OUT calls req->oldfunc, so no extra KPI symbol is needed.
++    int err = SYSCTL_OUT(req, out, n + 1);
++    IOFree(out, outCap);
++    IOFree(snap, sizeof(HciTrace::State));
++    return err;
++}
++
++// Root write only. Reads are a no-op.
++static int sysctlTraceClearHandler SYSCTL_HANDLER_ARGS
++{
++    if (req->newptr == 0)
++        return 0;
++    if (proc_suser(current_proc()) != 0)
++        return EPERM;
++    if (gTraceLock != nullptr) {
++        IOInterruptState state = IOSimpleLockLockDisableInterrupt(gTraceLock);
++        HciTrace::clearState(gTrace);
++        IOSimpleLockUnlockEnableInterrupt(gTraceLock, state);
++    }
++    return 0;
++}
++
++#endif
++
++SYSCTL_DECL(_debug);
++SYSCTL_NODE(_debug, OID_AUTO, mtkbt, CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, "MediaTek Bluetooth patcher diagnostics");
++#if MTKBT_DIAG
++SYSCTL_PROC(_debug_mtkbt, OID_AUTO, trace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
++            sysctlTraceHandler, "A", "HCI/ATT trace ring");
++SYSCTL_PROC(_debug_mtkbt, OID_AUTO, trace_clear, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED, nullptr, 0,
++            sysctlTraceClearHandler, "I", "clear the trace ring (root)");
++SYSCTL_INT(_debug_mtkbt, OID_AUTO, phy2m, CTLFLAG_RW | CTLFLAG_LOCKED, &gDiagPhy2m, 0,
++           "fake LE PHY event: 1 = 2M/2M, 0 = 1M/1M");
++SYSCTL_INT(_debug_mtkbt, OID_AUTO, phyfake, CTLFLAG_RW | CTLFLAG_LOCKED, &gDiagPhyFake, 0,
++           "rewrite the extra Read Remote Features completion into the fake PHY event");
++SYSCTL_INT(_debug_mtkbt, OID_AUTO, dup, CTLFLAG_RW | CTLFLAG_LOCKED, &gDiagDup, 0,
++           "send the duplicate LE Read Remote Features command");
++#endif
++SYSCTL_INT(_debug_mtkbt, OID_AUTO, connack, CTLFLAG_RW | CTLFLAG_LOCKED, &gDiagConnAck, 0,
++           "accept the rejected LE connection parameter update response: 1 = rewrite, 0 = pass through");
++
++// Called once, from newInitPipe() when the interrupt pipe is first hooked. Never from a completion.
++static void registerDiagSysctls()
++{
++    sysctl_register_oid(&sysctl__debug_mtkbt);
++#if MTKBT_DIAG
++    sysctl_register_oid(&sysctl__debug_mtkbt_trace);
++    sysctl_register_oid(&sysctl__debug_mtkbt_trace_clear);
++    sysctl_register_oid(&sysctl__debug_mtkbt_phy2m);
++    sysctl_register_oid(&sysctl__debug_mtkbt_phyfake);
++    sysctl_register_oid(&sysctl__debug_mtkbt_dup);
++#endif
++    sysctl_register_oid(&sysctl__debug_mtkbt_connack);
++}
++
++static void unregisterDiagSysctls()
++{
++    sysctl_unregister_oid(&sysctl__debug_mtkbt_connack);
++#if MTKBT_DIAG
++    sysctl_unregister_oid(&sysctl__debug_mtkbt_dup);
++    sysctl_unregister_oid(&sysctl__debug_mtkbt_phyfake);
++    sysctl_unregister_oid(&sysctl__debug_mtkbt_phy2m);
++    sysctl_unregister_oid(&sysctl__debug_mtkbt_trace_clear);
++    sysctl_unregister_oid(&sysctl__debug_mtkbt_trace);
++#endif
++    sysctl_unregister_oid(&sysctl__debug_mtkbt);
++}
+ 
+ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion, unsigned int timeout)
+ {
++    if (!isMtkBtClassHostRequest(that, request)) {
++        return FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
++    }
++
+     HciCommandHdr *hdr = nullptr;
+     uint32_t hdrLen = 0;
+     char hciBuf[MAX_HCI_BUF_LEN] = {0};
+-    
++
+     if (data == nullptr) {
+-        if (descriptor != nullptr) {
++        if (descriptor != nullptr &&
++            (getKernelVersion() < KernelVersion::Sequoia || !descriptor->prepare(kIODirectionOut))) {
+             IOByteCount descLen = descriptor->getLength();
+             if (descLen > 0) {
+                 descriptor->readBytes(0, hciBuf, min(descLen, (IOByteCount)MAX_HCI_BUF_LEN));
+                 hdrLen = (uint32_t)min(descLen, (IOByteCount)MAX_HCI_BUF_LEN);
++#if MTKBT_DIAG
++                traceRecord(HciTrace::KindCmd, (const uint8_t *)hciBuf, hdrLen);
++#endif
+             }
++            if (getKernelVersion() >= KernelVersion::Sequoia)
++                descriptor->complete(kIODirectionOut);
+         }
+         hdr = (HciCommandHdr *)hciBuf;
+         if (hdr && hdr->opcode == HCI_OP_LE_SET_SCAN_PARAM) {
+@@ -204,15 +537,42 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
+                     SYSLOG(DRV_NAME, "[PATCH] Resend LE SCAN PARAM HCI %d", ret);
+                 }
+             }
++        } else if (gDiagDup && hdr && hdr->opcode == HCI_OP_LE_READ_REMOTE_FEATURES &&
++                   hdrLen >= sizeof(HciCommandHdr) + 2) {
++            // Duplicar o comando gera um segundo Read Remote Features Complete
++            // para o mesmo handle; o completion transforma esse evento extra no
++            // LE PHY Update Complete que o Ventura+ espera antes de liberar o
++            // security. request/length sao copiados para nao mexer na chamada
++            // original do caller.
++            uint16_t connectionHandle = (uint16_t)(hdr->data[0] | (hdr->data[1] << 8));
++            StandardUSB::DeviceRequest extraRequest = request;
++            unsigned int extraLength = length;
++            IOReturn ret = FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(that, provider, extraRequest, nullptr, descriptor, extraLength, nullptr, timeout);
++            if (ret == kIOReturnSuccess) {
++                armFeatureHandle(connectionHandle);
++#if MTKBT_DIAG
++                // The duplicate goes out as a real command, so trace it as one.
++                traceRecord(HciTrace::KindCmd, (const uint8_t *)hciBuf, hdrLen);
++#endif
++            }
++            _statCmd++;
++            if (ret == kIOReturnSuccess) _statDupOk++; else _statDupFail++;
++            publishStats();
++            SYSLOG(DRV_NAME, "[PATCH] Sent extra LE Read Remote Features %d handle 0x%04x", ret, connectionHandle);
+         }
+     } else {
+         hdr = (HciCommandHdr *)data;
+-        hdrLen = request.wLength - 3;
++        hdrLen = request.wLength >= sizeof(HciCommandHdr) ? request.wLength - (uint32_t)sizeof(HciCommandHdr) : 0;
++#if MTKBT_DIAG
++        traceRecord(HciTrace::KindCmd, (const uint8_t *)data, min((uint32_t)request.wLength, (uint32_t)64));
++#endif
+     }
+     if (hdr) {
+         // HCI reset, we need to send Random address again
+-        if (hdr->opcode == HCI_OP_RESET)
++        if (hdr->opcode == HCI_OP_RESET) {
+             _randomAddressInit = false;
++            resetFeatureHandles();
++        }
+ #if DEBUG
+         DBGLOG(DRV_NAME, "[%s] bRequest: 0x%x direction: %s type: %s recipient: %s wValue: 0x%02x wIndex: 0x%02x opcode: 0x%04x len: %d length: %d async: %d", provider->getName(), request.bRequest, requestDirectionNames[(request.bmRequestType & kDeviceRequestDirectionMask) >> kDeviceRequestDirectionPhase], requestRecipientNames[(request.bmRequestType & kDeviceRequestRecipientMask) >> kDeviceRequestRecipientPhase], requestTypeNames[(request.bmRequestType & kDeviceRequestTypeMask) >> kDeviceRequestTypePhase], request.wValue, request.wIndex, hdr->opcode, hdr->len, request.wLength, completion != nullptr);
+         if (hdrLen) {
+@@ -226,3 +586,379 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
+     }
+     return FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
+ }
++
++#define HCI_EVT_LE_META                               0x3E
++#define HCI_EVT_LE_META_READ_REMOTE_FEATURES_COMPLETE 0x04
++#define HCI_EVT_LE_META_DATA_LENGTH_CHANGE            0x07
++#define HCI_EVT_LE_META_PHY_UPDATE_COMPLETE           0x0C
++
++// evt(1) plen(1) subevent(1) status(1) handle(2)
++#define HCI_EVT_LE_META_MIN_LEN                       6
++#define HCI_EVT_PHY_UPDATE_COMPLETE_LEN               8
++// subevent 0x07 nao tem status: handle em [3][4]
++#define HCI_EVT_DATA_LENGTH_CHANGE_LEN                13
++
++// Handles reais usam 12 bits; os bits altos guardam o estagio do handle.
++#define FEATURE_HANDLE_MASK                           0x0FFF
++#define FEATURE_HANDLE_SEEN_FLAG                      0x8000
++#define FEATURE_HANDLE_PHY_DONE_FLAG                  0x4000
++
++bool CAirportMtkBtPatcher::armFeatureHandle(uint16_t handle)
++{
++    if (_stateLock == nullptr)
++        return false;
++
++    bool armed = false;
++    IOInterruptState state = IOSimpleLockLockDisableInterrupt(_stateLock);
++    for (uint32_t i = 0; i < _pendingFeatureHandleCount; i++) {
++        if ((_pendingFeatureHandles[i] & FEATURE_HANDLE_MASK) == handle) {
++            _pendingFeatureHandles[i] = handle;
++            armed = true;
++            break;
++        }
++    }
++    if (!armed && _pendingFeatureHandleCount < kMaxPendingFeatureHandles) {
++        _pendingFeatureHandles[_pendingFeatureHandleCount++] = handle;
++        armed = true;
++    }
++    IOSimpleLockUnlockEnableInterrupt(_stateLock, state);
++    return armed;
++}
++
++int CAirportMtkBtPatcher::consumeFeatureCompleteForHandle(uint16_t handle)
++{
++    if (_stateLock == nullptr)
++        return 0;
++
++    int action = 0;
++    IOInterruptState state = IOSimpleLockLockDisableInterrupt(_stateLock);
++    for (uint32_t i = 0; i < _pendingFeatureHandleCount; i++) {
++        if ((_pendingFeatureHandles[i] & FEATURE_HANDLE_MASK) != handle)
++            continue;
++        if (!(_pendingFeatureHandles[i] & FEATURE_HANDLE_SEEN_FLAG)) {
++            _pendingFeatureHandles[i] |= FEATURE_HANDLE_SEEN_FLAG;
++        } else if (!(_pendingFeatureHandles[i] & FEATURE_HANDLE_PHY_DONE_FLAG)) {
++            _pendingFeatureHandles[i] |= FEATURE_HANDLE_PHY_DONE_FLAG;
++            action = 1;
++        } else {
++            _pendingFeatureHandles[i] = _pendingFeatureHandles[_pendingFeatureHandleCount - 1];
++            _pendingFeatureHandleCount--;
++            action = 2;
++        }
++        break;
++    }
++    IOSimpleLockUnlockEnableInterrupt(_stateLock, state);
++    return action;
++}
++
++void CAirportMtkBtPatcher::resetFeatureHandles()
++{
++    if (_stateLock == nullptr)
++        return;
++    IOInterruptState state = IOSimpleLockLockDisableInterrupt(_stateLock);
++    _pendingFeatureHandleCount = 0;
++    IOSimpleLockUnlockEnableInterrupt(_stateLock, state);
++}
++
++void CAirportMtkBtPatcher::asyncIOCompletion(void *owner, void *parameter, IOReturn status, uint32_t bytesTransferred)
++{
++    AsyncOwnerData *asyncOwner = (AsyncOwnerData *)owner;
++    if (asyncOwner == nullptr)
++        return;
++
++    IOUSBHostCompletionAction action = asyncOwner->action;
++    void *realOwner = asyncOwner->owner;
++    IOMemoryDescriptor *dataBuffer = asyncOwner->dataBuffer;
++    bool prepared = asyncOwner->prepared;
++    uint8_t asyncOwnerKind = asyncOwner->kind;
++    IOMemoryDescriptor *ackBuffer = asyncOwner->ackBuffer;
++    IOFree(asyncOwner, sizeof(AsyncOwnerData));
++
++    // Our own rewritten Conn Param response is done with the wire; free it exactly once here.
++    if (ackBuffer != nullptr) {
++        ackBuffer->complete(kIODirectionOut);
++        ackBuffer->release();
++        publishStats();
++    }
++
++    // AppleUSBIORequest::complete() desliga o descriptor antes de chamar esta
++    // action; ler descriptor desligado panica no getPhysicalSegment(). So o
++    // prepare() extra do newAsyncIO deixa o buffer seguro aqui.
++    if (prepared && dataBuffer != nullptr) {
++        if (asyncOwnerKind == 2) {
++            // Bulk OUT was traced before submission; only balance the prepare().
++            dataBuffer->complete();
++            if (action != nullptr)
++                action(realOwner, parameter, status, bytesTransferred);
++            return;
++        }
++        if (asyncOwnerKind == 1) {
++            // Reads never go past bytesTransferred, getLength() or the scratch size.
++            uint8_t aclBuf[ACL_SCRATCH_MAX] = {0};
++            IOByteCount aclWant = bytesTransferred;
++            if (aclWant > dataBuffer->getLength())
++                aclWant = dataBuffer->getLength();
++            if (aclWant > sizeof(aclBuf))
++                aclWant = sizeof(aclBuf);
++            IOByteCount aclGot = aclWant > 0 ? dataBuffer->readBytes(0, aclBuf, aclWant) : 0;
++            if (bytesTransferred >= 9 && aclGot >= 9) {
++                uint16_t cid = (uint16_t)(aclBuf[6] | (aclBuf[7] << 8));
++                _statAclPkts++;
++                _statAclBytes += bytesTransferred;
++                if (cid == 0x0004) {
++                    _statAttPkts++;
++                    if (aclBuf[8] == 0x1B)
++                        _statNtfyPkts++;
++                }
++                publishStats();
++            }
++#if MTKBT_DIAG
++            traceRecord(HciTrace::KindAclIn, aclBuf, (size_t)aclGot);
++#endif
++            dataBuffer->complete();
++            if (action != nullptr)
++                action(realOwner, parameter, status, bytesTransferred);
++            return;
++        }
++        // Trace what the device delivered, before the completion below rewrites it.
++#if MTKBT_DIAG
++        traceDescriptor(dataBuffer, bytesTransferred, HciTrace::KindEvt);
++#endif
++        if (bytesTransferred >= HCI_EVT_LE_META_MIN_LEN &&
++            dataBuffer->getLength() >= HCI_EVT_PHY_UPDATE_COMPLETE_LEN) {
++            uint8_t evtBuf[HCI_EVT_LE_META_MIN_LEN] = {0};
++            if (dataBuffer->readBytes(0, evtBuf, sizeof(evtBuf)) == sizeof(evtBuf)) {
++                const HciEventHdr *hdr = (const HciEventHdr *)evtBuf;
++                if (hdr->evt == HCI_EVT_LE_META) {
++                    recordEvent(hdr->evt, evtBuf[2], (uint16_t)(evtBuf[4] | (evtBuf[5] << 8)));
++                    if (evtBuf[2] == HCI_EVT_LE_META_READ_REMOTE_FEATURES_COMPLETE)
++                        _statEvt04++;
++                } else if (hdr->evt == 0x0E) {
++                    _statCC++;
++                    recordEvent(hdr->evt, 0, (uint16_t)(evtBuf[3] | (evtBuf[4] << 8)));
++                }
++                publishStats();
++                if (hdr->evt == HCI_EVT_LE_META &&
++                    (uint32_t)hdr->len + 2 <= bytesTransferred &&
++                    evtBuf[2] == HCI_EVT_LE_META_READ_REMOTE_FEATURES_COMPLETE) {
++                    uint16_t handle = (uint16_t)(evtBuf[4] | (evtBuf[5] << 8));
++                    int stage = consumeFeatureCompleteForHandle(handle);
++                    if (stage == 1 && gDiagPhyFake) {
++                        // O firmware so devolve uma completion extra, entao os
++                        // dois eventos falsos vao concatenados na mesma
++                        // transferencia: PHY Update e Data Length Change.
++                        // phy2m=0 (default) anuncia 1M/1M; phy2m=1 volta ao 2M/2M antigo.
++                        const uint8_t phyVal = gDiagPhy2m ? 0x02 : 0x01;
++                        uint8_t combo[HCI_EVT_PHY_UPDATE_COMPLETE_LEN + HCI_EVT_DATA_LENGTH_CHANGE_LEN] = {
++                            HCI_EVT_LE_META, 0x06, HCI_EVT_LE_META_PHY_UPDATE_COMPLETE,
++                            0x00, evtBuf[4], evtBuf[5], phyVal, phyVal,
++                            HCI_EVT_LE_META, 0x0B, HCI_EVT_LE_META_DATA_LENGTH_CHANGE,
++                            evtBuf[4], evtBuf[5], 0x1B, 0x00, 0x48, 0x01,
++                            0x1B, 0x00, 0x48, 0x01
++                        };
++                        if (dataBuffer->getLength() >= sizeof(combo) &&
++                            dataBuffer->writeBytes(0, combo, sizeof(combo)) == sizeof(combo)) {
++                            bytesTransferred = sizeof(combo);
++                            _statPhy++;
++                            _statLen++;
++                        }
++                    }
++                }
++            }
++        }
++        dataBuffer->complete();
++    }
++
++    if (action != nullptr)
++        action(realOwner, parameter, status, bytesTransferred);
++}
++
++// Private copy of a rejected L2CAP Connection Parameter Update Response with its result set to
++// "accepted". macOS's own buffer is never written. Returns nullptr when the packet is not that
++// response, the knob is off, or allocation/prepare fails; the caller then sends the original.
++static IOBufferMemoryDescriptor *makeConnAckBuffer(IOMemoryDescriptor *dataBuffer, uint32_t bytesTransferred)
++{
++    if (gDiagConnAck == 0 || bytesTransferred != 14 || dataBuffer->getLength() < 14)
++        return nullptr;
++    uint8_t pkt[14] = {0};
++    if (dataBuffer->readBytes(0, pkt, sizeof(pkt)) != sizeof(pkt))
++        return nullptr;
++    if (!ConnAck::isRejectedConnParamResponse(pkt, sizeof(pkt)))
++        return nullptr;
++    ConnAck::acceptConnParamResponse(pkt);
++    IOBufferMemoryDescriptor *ack = IOBufferMemoryDescriptor::withBytes(pkt, sizeof(pkt), kIODirectionOut);
++    if (ack == nullptr)
++        return nullptr;
++    if (ack->prepare(kIODirectionOut) != kIOReturnSuccess) {
++        ack->release();
++        return nullptr;
++    }
++    return ack;
++}
++
++IOReturn CAirportMtkBtPatcher::
++newAsyncIO(void *that, IOMemoryDescriptor* dataBuffer, uint32_t bytesTransferred, IOUSBHostCompletion* completion, uint32_t completionTimeoutMs)
++{
++    // Um contexto por transferencia: o pipe de interrupcao mantem varias
++    // leituras em voo e um wrapper compartilhado entregaria buffer/caller
++    // errados.
++    AsyncOwnerData *asyncOwner = nullptr;
++    IOMemoryDescriptor *submit = dataBuffer;
++#if MTKBT_DIAG
++    if (that != nullptr && (that == _hookPipeInstance || that == _hookAclPipe || that == _hookAclOutPipe) &&
++        dataBuffer != nullptr && completion != nullptr && completion->action != nullptr) {
++        // prepare()/complete() aninham por contagem de wire, entao segurar uma
++        // referencia extra so mantem o buffer ligado um pouco mais que o stack.
++        if (dataBuffer->prepare() == kIOReturnSuccess) {
++            asyncOwner = (AsyncOwnerData *)IOMalloc(sizeof(AsyncOwnerData));
++            if (asyncOwner != nullptr) {
++                asyncOwner->owner = completion->owner;
++                asyncOwner->action = completion->action;
++                asyncOwner->dataBuffer = dataBuffer;
++                asyncOwner->prepared = true;
++                asyncOwner->kind = (that == _hookAclPipe) ? 1 : ((that == _hookAclOutPipe) ? 2 : 0);
++                asyncOwner->ackBuffer = nullptr;
++                completion->owner = asyncOwner;
++                completion->action = asyncIOCompletion;
++                if (asyncOwner->kind == 2) {
++                    // Bulk OUT: the buffer is prepared and not submitted yet, so this is the moment to read it.
++                    // A rejected Conn Param response is replaced by our own accepted copy before submission.
++                    IOBufferMemoryDescriptor *ack = makeConnAckBuffer(dataBuffer, bytesTransferred);
++                    if (ack != nullptr) {
++                        asyncOwner->ackBuffer = ack;
++                        submit = ack;
++                        _statConnAck++;
++                    }
++                    // Trace the bytes that are really submitted to the controller.
++                    traceDescriptor(submit, bytesTransferred, HciTrace::KindAclOut);
++                }
++            } else {
++                dataBuffer->complete();
++            }
++        }
++    }
++
++#else
++    // Final build: interrupt and ACL IN keep their completion (stats, event parsing). Bulk OUT
++    // is only prepared when it is exactly 14 bytes; a rejected Connection Parameter Update
++    // Response gets our own accepted copy and a wrapper, anything else is undone and sent as-is.
++    if (that != nullptr && dataBuffer != nullptr && completion != nullptr && completion->action != nullptr) {
++        if (that == _hookPipeInstance || that == _hookAclPipe) {
++            if (dataBuffer->prepare() == kIOReturnSuccess) {
++                asyncOwner = (AsyncOwnerData *)IOMalloc(sizeof(AsyncOwnerData));
++                if (asyncOwner != nullptr) {
++                    asyncOwner->owner = completion->owner;
++                    asyncOwner->action = completion->action;
++                    asyncOwner->dataBuffer = dataBuffer;
++                    asyncOwner->prepared = true;
++                    asyncOwner->kind = (that == _hookAclPipe) ? 1 : 0;
++                    asyncOwner->ackBuffer = nullptr;
++                    completion->owner = asyncOwner;
++                    completion->action = asyncIOCompletion;
++                } else {
++                    dataBuffer->complete();
++                }
++            }
++        } else if (that == _hookAclOutPipe && bytesTransferred == 14 && dataBuffer->getLength() >= 14) {
++            if (dataBuffer->prepare() == kIOReturnSuccess) {
++                IOBufferMemoryDescriptor *ack = makeConnAckBuffer(dataBuffer, bytesTransferred);
++                if (ack != nullptr) {
++                    asyncOwner = (AsyncOwnerData *)IOMalloc(sizeof(AsyncOwnerData));
++                    if (asyncOwner != nullptr) {
++                        asyncOwner->owner = completion->owner;
++                        asyncOwner->action = completion->action;
++                        asyncOwner->dataBuffer = dataBuffer;
++                        asyncOwner->prepared = true;
++                        asyncOwner->kind = 2;
++                        asyncOwner->ackBuffer = ack;
++                        completion->owner = asyncOwner;
++                        completion->action = asyncIOCompletion;
++                        submit = ack;
++                        _statConnAck++;
++                    } else {
++                        ack->complete(kIODirectionOut);
++                        ack->release();
++                    }
++                }
++                if (asyncOwner == nullptr)
++                    dataBuffer->complete();   // undo the prepare; the caller's completion is untouched
++            }
++        }
++    }
++#endif
++
++    IOReturn ret = FunctionCast(newAsyncIO, callbackMtkBtPatcher->oldAsyncIO)(that, submit, bytesTransferred, completion, completionTimeoutMs);
++
++    if (asyncOwner != nullptr && ret != kIOReturnSuccess) {
++        IOMemoryDescriptor *ack = asyncOwner->ackBuffer;
++        completion->owner = asyncOwner->owner;
++        completion->action = asyncOwner->action;
++        dataBuffer->complete();
++        if (ack != nullptr) {
++            ack->complete(kIODirectionOut);
++            ack->release();
++            _statConnAck--;   // the rewritten packet never reached the controller
++        }
++        IOFree(asyncOwner, sizeof(AsyncOwnerData));
++    }
++    return ret;
++}
++
++static bool isMtkBluetoothDevice(const StandardUSB::DeviceDescriptor *deviceDescriptor)
++{
++    if (deviceDescriptor == nullptr)
++        return false;
++    uint16_t vendor = deviceDescriptor->idVendor;
++    if (vendor != 0x0E8D && vendor != 0x13D3 && vendor != 0x0489 && vendor != 0x04CA)
++        return false;
++    return (deviceDescriptor->bDeviceClass == 0xE0 &&
++            deviceDescriptor->bDeviceSubClass == 0x01 &&
++            deviceDescriptor->bDeviceProtocol == 0x01) ||
++           deviceDescriptor->bDeviceClass == 0xEF;
++}
++
++int CAirportMtkBtPatcher::
++newInitPipe(void *that, StandardUSB::EndpointDescriptor const *descriptor, const void *companionOrConfigDescriptor, AppleUSBHostController *controller, IOUSBHostDevice *device, IOUSBHostInterface *interface, unsigned char a7, unsigned short a8)
++{
++    int ret = FunctionCast(newInitPipe, callbackMtkBtPatcher->oldInitPipe)(that, descriptor, companionOrConfigDescriptor, controller, device, interface, a7, a8);
++    if (device != nullptr && descriptor != nullptr &&
++        isMtkBluetoothDevice(device->getDeviceDescriptor())) {
++        uint8_t epType = StandardUSB::getEndpointType(descriptor);
++        if (epType == kIOUSBEndpointTypeBulk &&
++            (descriptor->bEndpointAddress & 0x80) != 0) {
++            _hookAclPipe = that;
++            _statAclPkts = _statAclBytes = _statAttPkts = _statNtfyPkts = 0;
++            SYSLOG(DRV_NAME, "[PATCH] Hooked MediaTek Bluetooth ACL pipe %p", that);
++        }
++        if (epType == kIOUSBEndpointTypeBulk &&
++            (descriptor->bEndpointAddress & 0x80) == 0) {
++            _hookAclOutPipe = that;
++            SYSLOG(DRV_NAME, "[PATCH] Hooked MediaTek Bluetooth ACL OUT pipe %p", that);
++        }
++        if (epType == kIOUSBEndpointTypeInterrupt) {
++            if (_statsDevice != nullptr)
++                _statsDevice->release();
++            _statsDevice = device;
++            _statsDevice->retain();
++            _statMetaN = 0;
++            _statCmd = _statDupOk = _statDupFail = _statEvt04 = _statCC = _statPhy = _statLen = 0;
++            _statConnAck = 0;
++            publishStats();
++            if (_statsDevice != nullptr)
++#if MTKBT_DIAG
++                _statsDevice->setProperty("MtkBtPatchBuild", "diag2");
++#else
++                _statsDevice->setProperty("MtkBtPatchBuild", "final1");
++#endif
++            if (!gDiagSysctlRegistered) {
++                registerDiagSysctls();
++                gDiagSysctlRegistered = true;
++            }
++            _hookPipeInstance = that;
++            _randomAddressInit = false;
++            resetFeatureHandles();
++            SYSLOG(DRV_NAME, "[PATCH] Hooked MediaTek Bluetooth interrupt pipe %p", that);
++        }
++    }
++    return ret;
++}
+diff --git a/bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.hpp b/bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.hpp
+index 82f559d..e8e874e 100644
+--- a/bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.hpp
++++ b/bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.hpp
+@@ -18,16 +18,22 @@
+ 
+ #include <Headers/kern_patcher.hpp>
+ 
++#include <IOKit/IOLocks.h>
+ #include <IOKit/usb/IOUSBHostDevice.h>
+ 
+ #define DRV_NAME "smbtp"
+ 
+ class BluetoothDeviceAddress;
++class AppleUSBHostController;
++class IOUSBHostInterface;
+ 
+ typedef struct {
+     void *owner;
+     IOMemoryDescriptor *dataBuffer;
+     IOUSBHostCompletionAction action;
++    bool prepared;
++    uint8_t kind;
++    IOMemoryDescriptor *ackBuffer;   /* private rewritten Conn Param response (kind 2), else nullptr */
+ } AsyncOwnerData;
+ 
+ typedef struct __attribute__((packed))
+@@ -81,6 +87,8 @@ const char* _hexDumpHCIData(uint8_t *buf, size_t len)
+     return str;
+ }
+ 
++#define kMaxPendingFeatureHandles 16
++
+ class CAirportMtkBtPatcher {
+ public:
+     bool init();
+@@ -91,12 +99,25 @@ public:
+     
+     static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, unsigned int &length,IOUSBHostCompletion *completion, unsigned int timeout);
+ 
+-    
++    static IOReturn newAsyncIO(void *that, IOMemoryDescriptor *dataBuffer, uint32_t bytesTransferred, IOUSBHostCompletion *completion, uint32_t completionTimeoutMs);
++    static int newInitPipe(void *that, StandardUSB::EndpointDescriptor const *descriptor, const void *companionOrConfigDescriptor, AppleUSBHostController *controller, IOUSBHostDevice *device, IOUSBHostInterface *interface, unsigned char a7, unsigned short a8);
++    static void asyncIOCompletion(void *owner, void *parameter, IOReturn status, uint32_t bytesTransferred);
++
++    static bool armFeatureHandle(uint16_t handle);
++    static int consumeFeatureCompleteForHandle(uint16_t handle);
++    static void resetFeatureHandles();
++
+     mach_vm_address_t oldFindQueueRequest {};
+     mach_vm_address_t oldHostDeviceRequest {};
++    mach_vm_address_t oldAsyncIO {};
++    mach_vm_address_t oldInitPipe {};
+     
+ private:
+     static bool _randomAddressInit;
++    static void *_hookPipeInstance;
++    static IOSimpleLock *_stateLock;
++    static uint16_t _pendingFeatureHandles[kMaxPendingFeatureHandles];
++    static uint32_t _pendingFeatureHandleCount;
+ };
+ 
+ #endif /* AirportMtkBtPatcher_h */
+diff --git a/bluetooth/AirportMtkBtPatcher/ConnAck.hpp b/bluetooth/AirportMtkBtPatcher/ConnAck.hpp
+new file mode 100644
+index 0000000..6d162cc
+--- /dev/null
++++ b/bluetooth/AirportMtkBtPatcher/ConnAck.hpp
+@@ -0,0 +1,56 @@
++//
++//  ConnAck.hpp
++//  AirportMtkBtPatcher
++//
++//  Pure, kernel-free helpers for the L2CAP LE Connection Parameter Update Response
++//  rewrite. Compiled into the kext (both builds) and into the userland tests.
++//
++
++#ifndef ConnAck_hpp
++#define ConnAck_hpp
++
++#include <stddef.h>
++#include <stdint.h>
++
++namespace ConnAck {
++
++inline uint16_t u16le(const uint8_t *p)
++{
++    return (uint16_t)(p[0] | (p[1] << 8));
++}
++
++// L2CAP LE Connection Parameter Update Response as the bulk OUT pipe carries it:
++// one 14-byte transfer, PDU start, signalling length 2. Result 0x0001 is "rejected".
++// macOS sends this after the mouse's own request; the patcher can turn it into "accepted".
++// Returns false for every other input, including any length other than 14.
++inline bool isRejectedConnParamResponse(const uint8_t *buf, size_t len)
++{
++    if (buf == nullptr || len != 14)
++        return false;
++    const uint8_t pb = (uint8_t)((buf[1] >> 4) & 0x03);
++    if (pb != 0 && pb != 2)
++        return false;
++    if (u16le(buf + 2) != 10)      // ACL payload length
++        return false;
++    if (u16le(buf + 4) != 6)       // L2CAP length
++        return false;
++    if (u16le(buf + 6) != 0x0005)  // LE signalling CID
++        return false;
++    if (buf[8] != 0x13)            // Connection Parameter Update Response
++        return false;
++    if (u16le(buf + 10) != 2)      // signalling payload length
++        return false;
++    return u16le(buf + 12) == 0x0001;
++}
++
++// Sets the result of a response accepted by isRejectedConnParamResponse() to "accepted".
++// Caller must have checked the buffer first; buf must hold at least 14 bytes.
++inline void acceptConnParamResponse(uint8_t *buf)
++{
++    buf[12] = 0x00;
++    buf[13] = 0x00;
++}
++
++} // namespace ConnAck
++
++#endif /* ConnAck_hpp */
+diff --git a/bluetooth/AirportMtkBtPatcher/HciTrace.hpp b/bluetooth/AirportMtkBtPatcher/HciTrace.hpp
+new file mode 100644
+index 0000000..3c20cca
+--- /dev/null
++++ b/bluetooth/AirportMtkBtPatcher/HciTrace.hpp
+@@ -0,0 +1,488 @@
++//
++//  HciTrace.hpp
++//  AirportMtkBtPatcher (diag build)
++//
++//  Pure trace logic: no IOKit, no libc calls beyond what the caller provides.
++//  Compiled into the kext and into the userland tests under bluetooth/tests.
++//
++//  Redaction is an allow-list. Each record copies only the bytes listed for
++//  its packet type into a local scratch buffer, and only that buffer is pushed
++//  into the ring. Keystrokes, link keys, SMP key material, ATT write values
++//  and connection-parameter payloads are never copied unless a rule says so.
++//
++
++#ifndef HciTrace_hpp
++#define HciTrace_hpp
++
++#include <stddef.h>
++#include <stdint.h>
++
++namespace HciTrace {
++
++enum {
++    KindCmd = 0,
++    KindEvt = 1,
++    KindAclIn = 2,
++    KindAclOut = 3,
++};
++
++enum {
++    RingEntries = 2048,
++    EntryData = 20,
++    NotifyCap = 5,
++    NotifySlots = 8,
++    CmdParamMax = 17,
++    VendorParamMax = 4,
++    // How many bytes a caller should read from a buffer for one record.
++    ReadMax = 24,
++};
++
++struct Entry {
++    uint64_t timestamp;     // nanoseconds, filled by the caller
++    uint8_t kind;
++    uint8_t len;            // bytes stored in data[]
++    uint16_t origLen;       // full packet length as the protocol states it
++    uint8_t data[EntryData];
++};
++
++struct NotifySlot {
++    uint16_t handle;        // ACL connection handle (12 bits)
++    uint16_t count;         // inbound ATT notifications since the last LE connection complete
++    uint8_t used;
++};
++
++struct State {
++    Entry ring[RingEntries];
++    uint32_t head;          // next write index
++    uint32_t count;         // valid entries, at most RingEntries
++    uint64_t dropped;       // entries overwritten by ring wrap
++    uint64_t skipped;       // packets filtered out (skip rules and notification cap)
++    uint32_t nextSlot;      // round-robin victim when all notify slots are used
++    NotifySlot slots[NotifySlots];
++};
++
++#define HCI_TRACE_STATIC_ASSERT(cond, msg) typedef char msg[(cond) ? 1 : -1]
++HCI_TRACE_STATIC_ASSERT(sizeof(Entry) == 32, entry_size_is_32);
++
++// ---------------------------------------------------------------------------
++// Allow-lists
++// ---------------------------------------------------------------------------
++
++inline bool isScanNoise(uint16_t opcode)
++{
++    // 0xFC6F is the MediaTek WMT channel: the firmware download alone sends ~2000 of them.
++    return opcode == 0x200B || opcode == 0x200C || opcode == 0x2041 || opcode == 0x2042 ||
++           opcode == 0xFC6F;
++}
++
++// Commands whose parameters are stored (up to CmdParamMax bytes).
++inline bool cmdParamsAllowed(uint16_t opcode)
++{
++    switch (opcode) {
++    case 0x0406: case 0x2001: case 0x0C01: case 0x200D: case 0x2043:
++    case 0x2013: case 0x2016: case 0x2020: case 0x2021: case 0x2022:
++    case 0x2030: case 0x2031: case 0x2032:
++        return true;
++    default:
++        return false;
++    }
++}
++
++inline bool isAclAttOpWithHandle(uint8_t op)
++{
++    return op == 0x0A || op == 0x12 || op == 0x52 || op == 0x1B || op == 0x1D;
++}
++
++// ---------------------------------------------------------------------------
++// Bounded helpers
++// ---------------------------------------------------------------------------
++
++inline void pushEntry(State &s, uint64_t ts, uint8_t kind, const uint8_t *data, size_t len, uint32_t origLen)
++{
++    if (len > EntryData)
++        len = EntryData;
++    Entry &e = s.ring[s.head];
++    if (s.count == RingEntries)
++        s.dropped++;
++    else
++        s.count++;
++    e.timestamp = ts;
++    e.kind = kind;
++    e.len = (uint8_t)len;
++    e.origLen = (uint16_t)(origLen > 0xFFFFu ? 0xFFFFu : origLen);
++    for (size_t i = 0; i < len; i++)
++        e.data[i] = data[i];
++    s.head = (s.head + 1) % RingEntries;
++}
++
++inline uint16_t aclHandleOf(const uint8_t *buf)
++{
++    return (uint16_t)((buf[0] | ((buf[1] & 0x0F) << 8)) & 0x0FFF);
++}
++
++inline void resetNotify(State &s, uint16_t handle)
++{
++    for (uint32_t i = 0; i < NotifySlots; i++) {
++        if (s.slots[i].used && s.slots[i].handle == handle) {
++            s.slots[i].used = 0;
++            s.slots[i].count = 0;
++        }
++    }
++}
++
++// Returns the notification count for the handle after this one.
++inline uint32_t bumpNotify(State &s, uint16_t handle)
++{
++    for (uint32_t i = 0; i < NotifySlots; i++) {
++        if (s.slots[i].used && s.slots[i].handle == handle) {
++            if (s.slots[i].count < 0xFFFF)
++                s.slots[i].count++;
++            return s.slots[i].count;
++        }
++    }
++    uint32_t idx = NotifySlots;
++    for (uint32_t i = 0; i < NotifySlots; i++) {
++        if (!s.slots[i].used) {
++            idx = i;
++            break;
++        }
++    }
++    if (idx == NotifySlots) {
++        // Table full: evict round-robin. The evicted handle restarts its cap.
++        idx = s.nextSlot % NotifySlots;
++        s.nextSlot++;
++    }
++    s.slots[idx].handle = handle;
++    s.slots[idx].count = 1;
++    s.slots[idx].used = 1;
++    return 1;
++}
++
++// ---------------------------------------------------------------------------
++// Records
++// ---------------------------------------------------------------------------
++
++// buf starts at the HCI command header: opcode (LE, 2 bytes), plen (1 byte).
++inline void recordCommand(State &s, uint64_t ts, const uint8_t *buf, size_t avail)
++{
++    if (buf == nullptr || avail == 0)
++        return;
++    if (avail < 3) {
++        pushEntry(s, ts, KindCmd, buf, avail, (uint32_t)avail);
++        return;
++    }
++    uint16_t opcode = (uint16_t)(buf[0] | (buf[1] << 8));
++    uint8_t plen = buf[2];
++    if (isScanNoise(opcode)) {
++        s.skipped++;
++        return;
++    }
++    size_t want = 0;
++    if (cmdParamsAllowed(opcode))
++        want = CmdParamMax;
++    else if ((opcode >> 10) == 0x3F)
++        want = VendorParamMax;
++    size_t pAvail = avail - 3;
++    size_t pl = plen < pAvail ? plen : pAvail;
++    if (pl > want)
++        pl = want;
++    uint8_t out[EntryData];
++    out[0] = buf[0];
++    out[1] = buf[1];
++    out[2] = buf[2];
++    for (size_t i = 0; i < pl; i++)
++        out[3 + i] = buf[3 + i];
++    pushEntry(s, ts, KindCmd, out, 3 + pl, 3u + plen);
++}
++
++// Records one LE/HCI event starting at ev; got = bytes available for it,
++// evLen = plen + 2 as the header states.
++inline void recordOneEvent(State &s, uint64_t ts, const uint8_t *ev, size_t got, uint32_t evLen)
++{
++    uint8_t out[EntryData];
++    uint8_t code = ev[0];
++    switch (code) {
++    case 0x0E: { // Command Complete: keep ncmd, opcode, status only
++        if (got >= 5) {
++            uint16_t opcode = (uint16_t)(ev[3] | (ev[4] << 8));
++            if (isScanNoise(opcode)) {
++                s.skipped++;
++                return;
++            }
++        }
++        // code, plen, ncmd, opcode (2), status: nothing from the return parameters
++        size_t n = got < 6 ? got : 6;
++        for (size_t i = 0; i < n; i++)
++            out[i] = ev[i];
++        pushEntry(s, ts, KindEvt, out, n, evLen);
++        return;
++    }
++    case 0x05: case 0x08: case 0x0F: case 0x30: {
++        size_t n = got < EntryData ? got : EntryData;
++        pushEntry(s, ts, KindEvt, ev, n, evLen);
++        return;
++    }
++    case 0x13: // Number of Completed Packets
++        s.skipped++;
++        return;
++    case 0x3E: {
++        if (got < 3) {
++            pushEntry(s, ts, KindEvt, ev, got, evLen);
++            return;
++        }
++        uint8_t sub = ev[2];
++        switch (sub) {
++        case 0x02: case 0x0B: case 0x0D:
++            s.skipped++;
++            return;
++        case 0x01: case 0x0A: {
++            if (got >= 6) {
++                uint16_t handle = (uint16_t)((ev[4] | (ev[5] << 8)) & 0x0FFF);
++                resetNotify(s, handle);
++            }
++            size_t n = got < EntryData ? got : EntryData;
++            pushEntry(s, ts, KindEvt, ev, n, evLen);
++            return;
++        }
++        case 0x03: case 0x04: case 0x06: case 0x07: case 0x0C: {
++            size_t n = got < EntryData ? got : EntryData;
++            pushEntry(s, ts, KindEvt, ev, n, evLen);
++            return;
++        }
++        case 0x05: { // LTK Request: subevent + handle only
++            size_t n = got < 5 ? got : 5;
++            pushEntry(s, ts, KindEvt, ev, n, evLen);
++            return;
++        }
++        default: {   // not listed: header only
++            pushEntry(s, ts, KindEvt, ev, 2, evLen);
++            return;
++        }
++        }
++    }
++    default: // not listed: header only
++        pushEntry(s, ts, KindEvt, ev, 2, evLen);
++        return;
++    }
++}
++
++// buf is an HCI event transfer. Parses every event in it, bounded by avail.
++inline void recordEvents(State &s, uint64_t ts, const uint8_t *buf, size_t avail)
++{
++    if (buf == nullptr)
++        return;
++    size_t off = 0;
++    while (avail - off >= 2) {
++        const uint8_t *ev = buf + off;
++        size_t left = avail - off;
++        uint32_t evLen = (uint32_t)ev[1] + 2u;
++        size_t got = left < evLen ? left : evLen;
++        recordOneEvent(s, ts, ev, got, evLen);
++        if (left < evLen)
++            break;          // truncated tail: nothing more to parse
++        off += evLen;
++    }
++}
++
++// buf starts at the ACL header. kind is KindAclIn or KindAclOut.
++inline void recordAcl(State &s, uint64_t ts, uint8_t kind, const uint8_t *buf, size_t avail)
++{
++    if (buf == nullptr || avail == 0)
++        return;
++    if (avail < 4) {
++        pushEntry(s, ts, kind, buf, avail, (uint32_t)avail);
++        return;
++    }
++    uint8_t pb = (uint8_t)((buf[1] >> 4) & 0x03);
++    uint32_t dlen = (uint32_t)(buf[2] | (buf[3] << 8));
++    uint32_t origLen = 4u + dlen;
++    if (pb == 0x01) {       // continuation fragment: ACL header only
++        pushEntry(s, ts, kind, buf, 4, origLen);
++        return;
++    }
++    if (avail < 8) {        // partial L2CAP header: header bytes only
++        pushEntry(s, ts, kind, buf, avail, origLen);
++        return;
++    }
++    uint16_t l2len = (uint16_t)(buf[4] | (buf[5] << 8));
++    uint16_t cid = (uint16_t)(buf[6] | (buf[7] << 8));
++    uint8_t out[EntryData];
++    size_t n = 0;
++    for (size_t i = 0; i < 8; i++)
++        out[n++] = buf[i];
++
++    if (cid == 0x0004) {    // ATT
++        if (avail < 9) {
++            pushEntry(s, ts, kind, out, n, origLen);
++            return;
++        }
++        uint8_t op = buf[8];
++        if (op == 0x01) {   // error response: all 5 bytes of the PDU
++            size_t cp = avail - 8;
++            if (cp > 5)
++                cp = 5;
++            for (size_t i = 0; i < cp; i++)
++                out[n++] = buf[8 + i];
++            pushEntry(s, ts, kind, out, n, origLen);
++            return;
++        }
++        out[n++] = op;
++        if (isAclAttOpWithHandle(op)) {
++            if (avail < 11) {
++                pushEntry(s, ts, kind, out, n, origLen);
++                return;
++            }
++            if (op == 0x1B && kind == KindAclIn) {
++                uint16_t aclHandle = aclHandleOf(buf);
++                if (bumpNotify(s, aclHandle) > NotifyCap) {
++                    s.skipped++;
++                    return;
++                }
++            }
++            out[n++] = buf[9];
++            out[n++] = buf[10];
++            // Write Request with a 2-byte value (CCCD). Any other value is never stored.
++            if (op == 0x12 && l2len == 5 && avail >= 13) {
++                out[n++] = buf[11];
++                out[n++] = buf[12];
++            }
++        }
++        pushEntry(s, ts, kind, out, n, origLen);
++        return;
++    }
++    if (cid == 0x0005) {    // LE signalling: whole packet, up to 20 bytes
++        size_t cp = avail < EntryData ? avail : EntryData;
++        pushEntry(s, ts, kind, buf, cp, origLen);
++        return;
++    }
++    if (cid == 0x0006) {    // SMP: opcode only, never key material
++        if (avail >= 9)
++            out[n++] = buf[8];
++        pushEntry(s, ts, kind, out, n, origLen);
++        return;
++    }
++    pushEntry(s, ts, kind, out, n, origLen);  // other CIDs: header only
++}
++
++// ---------------------------------------------------------------------------
++// Snapshot and formatting (userland and kernel share these)
++// ---------------------------------------------------------------------------
++
++// Copies the counters and the valid ring contents, oldest first, into dst.
++// dst.ring[0..count) receives the entries; dst.head is set to count.
++inline void snapshot(const State &src, State &dst)
++{
++    dst.count = src.count;
++    dst.head = src.count % RingEntries;
++    dst.dropped = src.dropped;
++    dst.skipped = src.skipped;
++    uint32_t start = (src.count == RingEntries) ? src.head : 0;
++    for (uint32_t i = 0; i < src.count; i++) {
++        uint32_t from = (start + i) % RingEntries;
++        dst.ring[i] = src.ring[from];
++    }
++}
++
++inline void clearState(State &s)
++{
++    s.head = 0;
++    s.count = 0;
++    s.dropped = 0;
++    s.skipped = 0;
++    s.nextSlot = 0;
++    for (uint32_t i = 0; i < NotifySlots; i++) {
++        s.slots[i].used = 0;
++        s.slots[i].handle = 0;
++        s.slots[i].count = 0;
++    }
++}
++
++// Bounded writer used by the formatters; never writes past cap-1 plus NUL.
++struct Writer {
++    char *p;
++    size_t cap;
++    size_t n;
++    bool truncated;
++
++    void ch(char c)
++    {
++        if (n + 1 < cap) {
++            p[n] = c;
++            n++;
++        } else {
++            truncated = true;
++        }
++    }
++    void str(const char *s)
++    {
++        while (*s)
++            ch(*s++);
++    }
++    void dec(uint64_t v)
++    {
++        char tmp[24];
++        size_t k = 0;
++        do {
++            tmp[k++] = (char)('0' + (v % 10));
++            v /= 10;
++        } while (v && k < sizeof(tmp));
++        while (k)
++            ch(tmp[--k]);
++    }
++    void hex8(uint8_t v)
++    {
++        static const char digits[] = "0123456789abcdef";
++        ch(digits[(v >> 4) & 0x0F]);
++        ch(digits[v & 0x0F]);
++    }
++    void finish()
++    {
++        if (cap > 0)
++            p[n < cap ? n : cap - 1] = 0;
++    }
++};
++
++inline const char *kindName(uint8_t kind)
++{
++    switch (kind) {
++    case KindCmd: return "CMD";
++    case KindEvt: return "EVT";
++    case KindAclIn: return "ACL_IN";
++    case KindAclOut: return "ACL_OUT";
++    default: return "?";
++    }
++}
++
++// "<ns> <kind> <origlen> <hex>\n". Returns bytes written, excluding the NUL.
++inline size_t formatEntry(char *out, size_t cap, const Entry &e)
++{
++    Writer w{out, cap, 0, false};
++    w.dec(e.timestamp);
++    w.ch(' ');
++    w.str(kindName(e.kind));
++    w.ch(' ');
++    w.dec(e.origLen);
++    w.ch(' ');
++    for (uint8_t i = 0; i < e.len && i < EntryData; i++)
++        w.hex8(e.data[i]);
++    w.ch('\n');
++    w.finish();
++    return w.n;
++}
++
++// "dropped=<n> skipped=<n>\n"
++inline size_t formatTrailer(char *out, size_t cap, uint64_t dropped, uint64_t skipped)
++{
++    Writer w{out, cap, 0, false};
++    w.str("dropped=");
++    w.dec(dropped);
++    w.str(" skipped=");
++    w.dec(skipped);
++    w.ch('\n');
++    w.finish();
++    return w.n;
++}
++
++} // namespace HciTrace
++
++#endif /* HciTrace_hpp */
+diff --git a/bluetooth/AirportMtkBtPatcher/Info.plist b/bluetooth/AirportMtkBtPatcher/Info.plist
+index 2a7d871..a1a522b 100644
+--- a/bluetooth/AirportMtkBtPatcher/Info.plist
++++ b/bluetooth/AirportMtkBtPatcher/Info.plist
+@@ -40,6 +40,8 @@
+ 	<dict>
+ 		<key>as.vit9696.Lilu</key>
+ 		<string>1.2.0</string>
++		<key>com.apple.iokit.IOUSBHostFamily</key>
++		<string>1.2</string>
+ 		<key>com.apple.kpi.bsd</key>
+ 		<string>12.0.0</string>
+ 		<key>com.apple.kpi.dsep</key>
+diff --git a/bluetooth/bt-trace.py b/bluetooth/bt-trace.py
+new file mode 100644
+index 0000000..872827f
+--- /dev/null
++++ b/bluetooth/bt-trace.py
+@@ -0,0 +1,283 @@
++#!/usr/bin/env python3
++"""Readable timeline for the debug.mtkbt.trace sysctl of the diagnostic AirportMtkBtPatcher.
++
++Input is the sysctl text: one line per record, "<ns> <kind> <origlen> <hex>", then a
++trailer "dropped=N skipped=M". Read it from a file or from stdin:
++
++    sysctl -n debug.mtkbt.trace | python3 bluetooth/bt-trace.py
++    python3 bluetooth/bt-trace.py trace.txt
++
++Standard library only. Only the bytes the kext stores are available; fields beyond
++those are shown as missing rather than guessed.
++"""
++
++import argparse
++import sys
++
++KINDS = {"CMD", "EVT", "ACL_IN", "ACL_OUT"}
++
++COMMANDS = {
++    0x0C03: "Reset",
++    0x0406: "Disconnect",
++    0x0C01: "Set Event Mask",
++    0x2001: "LE Set Event Mask",
++    0x2005: "LE Set Random Address",
++    0x200B: "LE Set Scan Parameters",
++    0x200C: "LE Set Scan Enable",
++    0x200D: "LE Create Connection",
++    0x2016: "LE Read Remote Features",
++    0x2019: "LE Start Encryption",
++    0x201A: "LE Long Term Key Request Reply",
++    0x201B: "LE Long Term Key Request Negative Reply",
++    0x040B: "Link Key Request Reply",
++}
++
++EVENTS = {
++    0x05: "Disconnection Complete",
++    0x08: "Encryption Change",
++    0x0E: "Command Complete",
++    0x0F: "Command Status",
++    0x13: "Number Of Completed Packets",
++    0x3E: "LE Meta",
++}
++
++LE_SUBEVENTS = {
++    0x01: "LE Connection Complete",
++    0x03: "LE Connection Update Complete",
++    0x04: "LE Read Remote Features Complete",
++    0x05: "LE Long Term Key Request",
++    0x06: "LE Remote Connection Parameter Request",
++    0x07: "LE Data Length Change",
++    0x0A: "LE Enhanced Connection Complete",
++    0x0C: "LE PHY Update Complete",
++}
++
++ATT_OPS = {
++    0x01: "Error Response",
++    0x0A: "Read Request",
++    0x12: "Write Request",
++    0x52: "Write Command",
++    0x1B: "Handle Value Notification",
++    0x1D: "Handle Value Indication",
++}
++
++ATT_OPS_WITH_HANDLE = {0x0A, 0x12, 0x52, 0x1B, 0x1D}
++
++L2CAP_CIDS = {0x0004: "ATT", 0x0005: "LE signalling", 0x0006: "SMP"}
++
++LE_SIG_CODES = {0x12: "Connection Parameter Update Request", 0x13: "Connection Parameter Update Response"}
++
++
++def u16(data, off):
++    """Little-endian u16 at off, or None when the bytes are not stored."""
++    if off + 2 > len(data):
++        return None
++    return data[off] | (data[off + 1] << 8)
++
++
++def hx(value, width=4):
++    return "-" if value is None else "0x%0*X" % (width, value)
++
++
++def interval_ms(units):
++    return "%.2f ms" % (units * 1.25)
++
++
++def parse_lines(stream):
++    records = []
++    trailer = None
++    for raw in stream:
++        line = raw.strip()
++        if not line:
++            continue
++        if line.startswith("debug.mtkbt.trace:"):
++            line = line[len("debug.mtkbt.trace:"):].strip()
++        if line.startswith("dropped="):
++            trailer = line
++            continue
++        parts = line.split(" ", 3)
++        if len(parts) < 3 or parts[1] not in KINDS:
++            records.append({"bad": raw.rstrip("\n")})
++            continue
++        try:
++            ns = int(parts[0])
++            origlen = int(parts[2])
++        except ValueError:
++            records.append({"bad": raw.rstrip("\n")})
++            continue
++        hexpart = parts[3] if len(parts) == 4 else ""
++        try:
++            data = bytes.fromhex(hexpart)
++        except ValueError:
++            data = b""
++            records.append({"bad": raw.rstrip("\n")})
++            continue
++        records.append({"ns": ns, "kind": parts[1], "origlen": origlen, "data": data})
++    return records, trailer
++
++
++def decode_cmd(data):
++    opcode = u16(data, 0)
++    if opcode is None:
++        return "CMD (truncated)", None, None
++    name = COMMANDS.get(opcode, "opcode %s" % hx(opcode))
++    handle = None
++    if opcode in (0x0406, 0x2016) and len(data) >= 5:
++        handle = u16(data, 3)
++    if handle is not None:
++        return "CMD %s handle=%s" % (name, hx(handle)), handle, None
++    return "CMD %s" % name, handle, None
++
++
++def decode_evt(data):
++    if len(data) < 2:
++        return "EVT (truncated)", None, None
++    code = data[0]
++    name = EVENTS.get(code, "event %s" % hx(code, 2))
++    handle = None
++    conn = None
++    if code == 0x0E and len(data) >= 6:
++        opcode = u16(data, 3)
++        opname = COMMANDS.get(opcode, hx(opcode))
++        return "EVT Command Complete %s status=%s" % (opname, hx(data[5], 2)), None, None
++    if code == 0x0F and len(data) >= 4:
++        opcode = u16(data, 4) if len(data) >= 6 else None
++        return "EVT Command Status status=%s opcode=%s" % (hx(data[2], 2), hx(opcode)), None, None
++    if code == 0x05 and len(data) >= 5:
++        handle = u16(data, 3)
++        return "EVT Disconnection Complete handle=%s status=%s" % (hx(handle), hx(data[2], 2)), handle, None
++    if code == 0x08 and len(data) >= 5:
++        handle = u16(data, 3)
++        return "EVT Encryption Change handle=%s status=%s" % (hx(handle), hx(data[2], 2)), handle, None
++    if code == 0x3E:
++        if len(data) < 3:
++            return "EVT LE Meta (truncated)", None, None
++        sub = data[2]
++        subname = LE_SUBEVENTS.get(sub, "subevent %s" % hx(sub, 2))
++        if sub in (0x01, 0x03, 0x04, 0x0C, 0x0A) and len(data) >= 6:
++            handle = u16(data, 4)          # these subevents carry a status byte first
++        elif sub in (0x05, 0x06, 0x07) and len(data) >= 5:
++            handle = u16(data, 3)          # no status byte: handle right after the subevent
++        if sub == 0x03 and len(data) >= 12:
++            conn = {"interval": u16(data, 6), "latency": u16(data, 8), "timeout": u16(data, 10)}
++        if sub == 0x01 and len(data) >= 20:
++            conn = {"interval": u16(data, 14), "latency": u16(data, 16), "timeout": u16(data, 18)}
++        if sub == 0x06 and len(data) >= 13:
++            conn = {"interval_min": u16(data, 5), "interval_max": u16(data, 7),
++                    "latency": u16(data, 9), "timeout": u16(data, 11)}
++        return "EVT %s handle=%s" % (subname, hx(handle)), handle, conn
++    return "EVT %s" % name, handle, conn
++
++
++def decode_acl(kind, data, origlen):
++    if len(data) < 4:
++        return "%s (truncated header)" % kind, None, None
++    handle = u16(data, 0) & 0x0FFF
++    pb = (data[1] >> 4) & 0x03
++    head = "%s handle=%s" % (kind, hx(handle))
++    if pb == 1:
++        return head + " continuation fragment (payload not stored)", handle, None
++    if len(data) < 8:
++        return head + " (truncated L2CAP header)", handle, None
++    cid = u16(data, 6)
++    cidname = L2CAP_CIDS.get(cid, "CID %s" % hx(cid))
++    text = head + " %s len=%d" % (cidname, origlen - 4)
++    conn = None
++    if cid == 0x0004:
++        if len(data) < 9:
++            return text, handle, None
++        op = data[8]
++        opname = ATT_OPS.get(op, "ATT op %s" % hx(op, 2))
++        text += " " + opname
++        if op == 0x01 and len(data) >= 13:
++            text += " req=%s attr=%s err=%s" % (hx(data[9], 2), hx(u16(data, 10)), hx(data[12], 2))
++            return text, handle, None
++        if op in ATT_OPS_WITH_HANDLE and len(data) >= 11:
++            text += " attr=%s" % hx(u16(data, 9))
++            if op == 0x12 and origlen - 4 == 5 and len(data) >= 13:
++                value = data[11:13]
++                text += " CCCD=%s" % value.hex()
++        return text, handle, None
++    if cid == 0x0005:
++        if len(data) < 9:
++            return text, handle, None
++        code = data[8]
++        text += " " + LE_SIG_CODES.get(code, "code %s" % hx(code, 2))
++        if code == 0x12 and len(data) >= 20:
++            conn = {"interval_min": u16(data, 12), "interval_max": u16(data, 14),
++                    "latency": u16(data, 16), "timeout": u16(data, 18)}
++        if code == 0x13 and len(data) >= 14:
++            result = u16(data, 12)
++            text += " result=" + {0x0000: "accepted", 0x0001: "rejected"}.get(result, hx(result))
++        return text, handle, conn
++    if cid == 0x0006 and len(data) >= 9:
++        text += " SMP code=%s" % hx(data[8], 2)
++    return text, handle, None
++
++
++def describe(rec):
++    kind = rec["kind"]
++    data = rec["data"]
++    if kind == "CMD":
++        return decode_cmd(data)
++    if kind == "EVT":
++        return decode_evt(data)
++    return decode_acl(kind, data, rec["origlen"])
++
++
++def conn_text(conn):
++    if not conn:
++        return ""
++    parts = []
++    if "interval" in conn and conn["interval"] is not None:
++        parts.append("interval=%s" % interval_ms(conn["interval"]))
++    if "interval_min" in conn and conn["interval_min"] is not None:
++        parts.append("interval=%s..%s" % (interval_ms(conn["interval_min"]),
++                                          interval_ms(conn.get("interval_max") or 0)))
++    if conn.get("latency") is not None:
++        parts.append("latency=%d" % conn["latency"])
++    if conn.get("timeout") is not None:
++        parts.append("timeout=%d ms" % (conn["timeout"] * 10))
++    return "  [" + ", ".join(parts) + "]" if parts else ""
++
++
++def render(records, trailer, out):
++    good = [r for r in records if "ns" in r]
++    if not good:
++        out.write("no records\n")
++        if trailer:
++            out.write(trailer + "\n")
++        return
++    t0 = good[0]["ns"]
++    out.write("=== before the first LE connection ===\n")
++    for rec in records:
++        if "bad" in rec:
++            out.write("  ?? unparsed line: %s\n" % rec["bad"])
++            continue
++        text, handle, conn = describe(rec)
++        if rec["kind"] == "EVT" and rec["data"][:1] == b"\x3e" and len(rec["data"]) >= 3 \
++                and rec["data"][2] in (0x01, 0x0A):
++            hdl = u16(rec["data"], 4)
++            out.write("\n=== LE connection handle %s (%s) ===\n" % (
++                hx(hdl), "enhanced" if rec["data"][2] == 0x0A else "legacy"))
++        ms = (rec["ns"] - t0) / 1e6
++        out.write("%10.3f ms  %-7s %s%s\n" % (ms, rec["kind"], text, conn_text(conn)))
++    if trailer:
++        out.write("\n%s\n" % trailer)
++
++
++def main(argv):
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("file", nargs="?", help="trace text; stdin when omitted")
++    args = ap.parse_args(argv)
++    if args.file:
++        with open(args.file, "r", encoding="utf-8", errors="replace") as fh:
++            records, trailer = parse_lines(fh)
++    else:
++        records, trailer = parse_lines(sys.stdin)
++    render(records, trailer, sys.stdout)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1:]))
+diff --git a/bluetooth/build-bt-patcher-diag.sh b/bluetooth/build-bt-patcher-diag.sh
+new file mode 100755
+index 0000000..9261bb2
+--- /dev/null
++++ b/bluetooth/build-bt-patcher-diag.sh
+@@ -0,0 +1,96 @@
++#!/usr/bin/env bash
++# Builds only the diagnostic AirportMtkBtPatcher.kext (HCI/ATT trace, debug.mtkbt sysctls,
++# MtkBtPatchBuild=diag2) into build/Diag, with -DMTKBT_DIAG=1. Flags match the patcher section of
++# build-bluetooth.sh. Never writes build/Release, which holds the known-good kext. Nothing is
++# installed or loaded. BT_DIAG_OUT=<dir> redirects the output (used to check a build without
++# touching build/Diag); it still refuses build/Release.
++set -euo pipefail
++
++here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
++version="2.2.1"
++kernelsdk="${MACKERNELSDK:-$here/MacKernelSDK}"
++sdkhdr="$kernelsdk/Headers"
++libkmod="$kernelsdk/Library/x86_64/libkmod.a"
++clangxx="$(xcrun -f clang++)"
++clang="$(xcrun -f clang)"
++ld64="$(xcrun -f ld)"
++
++out="${BT_DIAG_OUT:-$here/build/Diag}"
++release="$here/build/Release"
++case "$out" in
++    "$release"|"$release"/*)
++        echo "refusing to write into build/Release" >&2
++        exit 1
++        ;;
++esac
++
++mkdir -p "$out"
++
++echo "=== Building AirportMtkBtPatcher diag (v$version) into $out ==="
++
++patch_obj="$out/obj-AirportMtkBtPatcher"
++patch_bundle="$out/AirportMtkBtPatcher.kext"
++rm -rf "$patch_obj" "$patch_bundle"
++mkdir -p "$patch_obj" "$patch_bundle/Contents/MacOS"
++
++patch_sources=(
++    bluetooth/AirportMtkBtPatcher/plugin_start.cpp
++    bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.cpp
++)
++
++patch_flags=(
++    -target x86_64-apple-macos10.12 -x c++ -std=gnu++14
++    -mkernel -fapple-kext -fno-rtti -fno-exceptions -fno-builtin -fno-common -nostdlib
++    -fno-use-cxa-atexit -fno-asynchronous-unwind-tables
++    -DKERNEL -DMODULE_VERSION=\"$version\" -DPRODUCT_NAME=AirportMtkBtPatcher -DPRODUCT_NAME_VALUE=\"AirportMtkBtPatcher\"
++    -DMTKBT_DIAG=1
++    -O2 -Wno-deprecated-register -Wno-everything -Werror=return-type
++)
++
++patch_incs=(
++    -I "$sdkhdr"
++    -I "$here/include/Lilu"
++    -I "$here/bluetooth/AirportMtkBtPatcher"
++)
++
++patch_objects=()
++for src in "${patch_sources[@]}"; do
++    o="$patch_obj/$(basename "$src").o"
++    patch_objects+=("$o")
++    "$clangxx" "${patch_flags[@]}" "${patch_incs[@]}" -c "$here/$src" -o "$o"
++done
++
++cat > "$patch_obj/kmod_info.c" <<KMOD
++#include <mach/kmod.h>
++extern kern_return_t AirportMtkBtPatcher_kern_start(kmod_info_t *, void *);
++extern kern_return_t AirportMtkBtPatcher_kern_stop(kmod_info_t *, void *);
++__attribute__((visibility("default"))) kmod_start_func_t *_realmain = 0;
++__attribute__((visibility("default"))) kmod_stop_func_t *_antimain = 0;
++__attribute__((visibility("default"))) kmod_info_t kmod_info = {
++    0, KMOD_INFO_VERSION, -1U, "com.arxusion.AirportMtkBtPatcher", "$version", -1, 0, 0, 0, 0,
++    AirportMtkBtPatcher_kern_start, AirportMtkBtPatcher_kern_stop,
++};
++KMOD
++"$clang" -target x86_64-apple-macos10.12 -mkernel -fno-builtin -fno-common -nostdlib -DKERNEL \
++    -I "$sdkhdr" -c "$patch_obj/kmod_info.c" -o "$patch_obj/kmod_info.o"
++patch_objects+=("$patch_obj/kmod_info.o")
++
++"$ld64" -arch x86_64 -kext -static -macos_version_min 10.12 -undefined dynamic_lookup \
++    -o "$patch_bundle/Contents/MacOS/AirportMtkBtPatcher" "${patch_objects[@]}" "$libkmod"
++
++python3 -I - "$here/bluetooth/AirportMtkBtPatcher/Info.plist" "$patch_bundle/Contents/Info.plist" "$version" "AirportMtkBtPatcher" "com.arxusion.AirportMtkBtPatcher" <<'PY'
++import sys
++src, dst, ver, name, bid = sys.argv[1:6]
++s = open(src).read()
++for k, v in {"$(DEVELOPMENT_LANGUAGE)": "en", "$(EXECUTABLE_NAME)": name,
++             "$(PRODUCT_BUNDLE_IDENTIFIER)": bid, "$(PRODUCT_NAME)": name,
++             "$(PRODUCT_NAME:rfc1034identifier)": name,
++             "$(PRODUCT_BUNDLE_PACKAGE_TYPE)": "KEXT", "$(MODULE_VERSION)": ver,
++             "$(CURRENT_PROJECT_VERSION)": ver, "$(MARKETING_VERSION)": ver}.items():
++    s = s.replace(k, v)
++open(dst, "w").write(s)
++PY
++plutil -lint -s "$patch_bundle/Contents/Info.plist"
++echo "Built $patch_bundle"
++file "$patch_bundle/Contents/MacOS/AirportMtkBtPatcher"
++md5 "$patch_bundle/Contents/MacOS/AirportMtkBtPatcher"
+diff --git a/bluetooth/build-bt-patcher-final.sh b/bluetooth/build-bt-patcher-final.sh
+new file mode 100755
+index 0000000..94b5bfa
+--- /dev/null
++++ b/bluetooth/build-bt-patcher-final.sh
+@@ -0,0 +1,96 @@
++#!/usr/bin/env bash
++# Builds the final AirportMtkBtPatcher.kext (no trace ring, no phy/dup/phyfake knobs, only the
++# connack sysctl; MtkBtPatchBuild=final1) into build/Final, with -DMTKBT_DIAG=0. Flags match
++# build-bt-patcher-diag.sh. Refuses to write into build/Release or build/Diag. Nothing is
++# installed or loaded.
++set -euo pipefail
++
++here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
++version="2.2.1"
++kernelsdk="${MACKERNELSDK:-$here/MacKernelSDK}"
++sdkhdr="$kernelsdk/Headers"
++libkmod="$kernelsdk/Library/x86_64/libkmod.a"
++clangxx="$(xcrun -f clang++)"
++clang="$(xcrun -f clang)"
++ld64="$(xcrun -f ld)"
++
++out="$here/build/Final"
++release="$here/build/Release"
++diag="$here/build/Diag"
++case "$out" in
++    "$release"|"$release"/*|"$diag"|"$diag"/*)
++        echo "refusing to write into build/Release or build/Diag" >&2
++        exit 1
++        ;;
++esac
++
++mkdir -p "$out"
++
++echo "=== Building AirportMtkBtPatcher final (v$version) into build/Final ==="
++
++patch_obj="$out/obj-AirportMtkBtPatcher"
++patch_bundle="$out/AirportMtkBtPatcher.kext"
++rm -rf "$patch_obj" "$patch_bundle"
++mkdir -p "$patch_obj" "$patch_bundle/Contents/MacOS"
++
++patch_sources=(
++    bluetooth/AirportMtkBtPatcher/plugin_start.cpp
++    bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.cpp
++)
++
++patch_flags=(
++    -target x86_64-apple-macos10.12 -x c++ -std=gnu++14
++    -mkernel -fapple-kext -fno-rtti -fno-exceptions -fno-builtin -fno-common -nostdlib
++    -fno-use-cxa-atexit -fno-asynchronous-unwind-tables
++    -DKERNEL -DMODULE_VERSION=\"$version\" -DPRODUCT_NAME=AirportMtkBtPatcher -DPRODUCT_NAME_VALUE=\"AirportMtkBtPatcher\"
++    -DMTKBT_DIAG=0
++    -O2 -Wno-deprecated-register -Wno-everything -Werror=return-type
++)
++
++patch_incs=(
++    -I "$sdkhdr"
++    -I "$here/include/Lilu"
++    -I "$here/bluetooth/AirportMtkBtPatcher"
++)
++
++patch_objects=()
++for src in "${patch_sources[@]}"; do
++    o="$patch_obj/$(basename "$src").o"
++    patch_objects+=("$o")
++    "$clangxx" "${patch_flags[@]}" "${patch_incs[@]}" -c "$here/$src" -o "$o"
++done
++
++cat > "$patch_obj/kmod_info.c" <<KMOD
++#include <mach/kmod.h>
++extern kern_return_t AirportMtkBtPatcher_kern_start(kmod_info_t *, void *);
++extern kern_return_t AirportMtkBtPatcher_kern_stop(kmod_info_t *, void *);
++__attribute__((visibility("default"))) kmod_start_func_t *_realmain = 0;
++__attribute__((visibility("default"))) kmod_stop_func_t *_antimain = 0;
++__attribute__((visibility("default"))) kmod_info_t kmod_info = {
++    0, KMOD_INFO_VERSION, -1U, "com.arxusion.AirportMtkBtPatcher", "$version", -1, 0, 0, 0, 0,
++    AirportMtkBtPatcher_kern_start, AirportMtkBtPatcher_kern_stop,
++};
++KMOD
++"$clang" -target x86_64-apple-macos10.12 -mkernel -fno-builtin -fno-common -nostdlib -DKERNEL \
++    -I "$sdkhdr" -c "$patch_obj/kmod_info.c" -o "$patch_obj/kmod_info.o"
++patch_objects+=("$patch_obj/kmod_info.o")
++
++"$ld64" -arch x86_64 -kext -static -macos_version_min 10.12 -undefined dynamic_lookup \
++    -o "$patch_bundle/Contents/MacOS/AirportMtkBtPatcher" "${patch_objects[@]}" "$libkmod"
++
++python3 -I - "$here/bluetooth/AirportMtkBtPatcher/Info.plist" "$patch_bundle/Contents/Info.plist" "$version" "AirportMtkBtPatcher" "com.arxusion.AirportMtkBtPatcher" <<'PY'
++import sys
++src, dst, ver, name, bid = sys.argv[1:6]
++s = open(src).read()
++for k, v in {"$(DEVELOPMENT_LANGUAGE)": "en", "$(EXECUTABLE_NAME)": name,
++             "$(PRODUCT_BUNDLE_IDENTIFIER)": bid, "$(PRODUCT_NAME)": name,
++             "$(PRODUCT_NAME:rfc1034identifier)": name,
++             "$(PRODUCT_BUNDLE_PACKAGE_TYPE)": "KEXT", "$(MODULE_VERSION)": ver,
++             "$(CURRENT_PROJECT_VERSION)": ver, "$(MARKETING_VERSION)": ver}.items():
++    s = s.replace(k, v)
++open(dst, "w").write(s)
++PY
++plutil -lint -s "$patch_bundle/Contents/Info.plist"
++echo "Built $patch_bundle"
++file "$patch_bundle/Contents/MacOS/AirportMtkBtPatcher"
++md5 "$patch_bundle/Contents/MacOS/AirportMtkBtPatcher"
+diff --git a/bluetooth/tests/connack_test.cpp b/bluetooth/tests/connack_test.cpp
+new file mode 100644
+index 0000000..d8bc9c3
+--- /dev/null
++++ b/bluetooth/tests/connack_test.cpp
+@@ -0,0 +1,110 @@
++//
++//  connack_test.cpp
++//  Userland tests for AirportMtkBtPatcher/ConnAck.hpp (rewrite of macOS's rejected
++//  L2CAP LE Connection Parameter Update Response). Kernel-free, so it runs the same
++//  with MTKBT_DIAG=0 and MTKBT_DIAG=1.
++//
++//  Build and run (ASan + UBSan): bluetooth/tests/run-hcitrace-tests.sh
++//
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "../AirportMtkBtPatcher/ConnAck.hpp"
++
++static int gFailures = 0;
++static int gChecks = 0;
++
++#define CHECK(cond)                                                              \
++    do {                                                                         \
++        gChecks++;                                                               \
++        if (!(cond)) {                                                           \
++            gFailures++;                                                         \
++            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
++        }                                                                        \
++    } while (0)
++
++// Connection Parameter Update Response detection (rewrite of macOS's rejection).
++static const uint8_t kRejectedSample[14] = {
++    0x00, 0x02, 0x0a, 0x00, 0x06, 0x00, 0x05, 0x00, 0x13, 0xb1, 0x02, 0x00, 0x01, 0x00};
++
++// Copies n bytes into an exactly sized heap block so ASan sees any read past n.
++static bool isRejectedWithLen(const uint8_t *src, size_t srcLen, size_t n)
++{
++    uint8_t *p = (uint8_t *)malloc(n > 0 ? n : 1);
++    if (p == nullptr)
++        return false;
++    for (size_t i = 0; i < n && i < srcLen; i++)
++        p[i] = src[i];
++    bool r = ConnAck::isRejectedConnParamResponse(p, n);
++    free(p);
++    return r;
++}
++
++static void testConnParamRejectedSample()
++{
++    CHECK(isRejectedWithLen(kRejectedSample, 14, 14));
++    CHECK(ConnAck::isRejectedConnParamResponse(nullptr, 14) == false);
++    CHECK(ConnAck::isRejectedConnParamResponse(kRejectedSample, 0) == false);
++}
++
++static void testConnParamAcceptedIsNotRejected()
++{
++    uint8_t b[14];
++    for (int i = 0; i < 14; i++)
++        b[i] = kRejectedSample[i];
++    ConnAck::acceptConnParamResponse(b);
++    CHECK(b[12] == 0x00 && b[13] == 0x00);
++    CHECK(isRejectedWithLen(b, 14, 14) == false);
++    // Result 0x0000 as sent by the peer is not a rejection.
++    uint8_t zero[14];
++    for (int i = 0; i < 14; i++)
++        zero[i] = kRejectedSample[i];
++    zero[12] = 0x00;
++    CHECK(isRejectedWithLen(zero, 14, 14) == false);
++}
++
++// Flips one field at a time; every variant must be refused.
++static void testConnParamSingleFieldDeviations()
++{
++    struct Dev { size_t off; uint8_t val; const char *what; };
++    static const Dev devs[] = {
++        {1, 0x30, "PB=3 (continuation of fragmented PDU is not a start)"},
++        {1, 0x10, "PB=1"},
++        {2, 0x0b, "ACL len 11"},
++        {4, 0x07, "L2CAP len 7"},
++        {6, 0x06, "CID 0x0006 (SMP)"},
++        {8, 0x12, "code 0x12 (request)"},
++        {10, 0x03, "signalling len 3"},
++        {12, 0x02, "result 0x0002"},
++        {13, 0x01, "result high byte set"},
++    };
++    for (size_t d = 0; d < sizeof(devs) / sizeof(devs[0]); d++) {
++        uint8_t b[14];
++        for (int i = 0; i < 14; i++)
++            b[i] = kRejectedSample[i];
++        b[devs[d].off] = devs[d].val;
++        CHECK(isRejectedWithLen(b, 14, 14) == false);
++    }
++}
++
++// Every length except 14 is refused, and the reads stay inside the allocation.
++static void testConnParamLengths()
++{
++    for (size_t n = 0; n <= 20; n++) {
++        if (n == 14)
++            continue;
++        CHECK(isRejectedWithLen(kRejectedSample, 14, n) == false);
++    }
++}
++
++int main()
++{
++    testConnParamRejectedSample();
++    testConnParamAcceptedIsNotRejected();
++    testConnParamSingleFieldDeviations();
++    testConnParamLengths();
++    printf("connack tests: %d checks, %d failures\n", gChecks, gFailures);
++    return gFailures == 0 ? 0 : 1;
++}
+diff --git a/bluetooth/tests/hcitrace_test.cpp b/bluetooth/tests/hcitrace_test.cpp
+new file mode 100644
+index 0000000..6f5382e
+--- /dev/null
++++ b/bluetooth/tests/hcitrace_test.cpp
+@@ -0,0 +1,440 @@
++//
++//  hcitrace_test.cpp
++//  Userland tests for AirportMtkBtPatcher/HciTrace.hpp.
++//
++//  Build and run (ASan + UBSan):
++//    bluetooth/tests/run-hcitrace-tests.sh
++//
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "../AirportMtkBtPatcher/HciTrace.hpp"
++
++using namespace HciTrace;
++
++static int gFailures = 0;
++static int gChecks = 0;
++
++#define CHECK(cond)                                                              \
++    do {                                                                         \
++        gChecks++;                                                               \
++        if (!(cond)) {                                                           \
++            gFailures++;                                                         \
++            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
++        }                                                                        \
++    } while (0)
++
++static State gState;
++
++static void reset() { clearState(gState); }
++
++static const Entry &last()
++{
++    return gState.ring[(gState.head + RingEntries - 1) % RingEntries];
++}
++
++// True when `needle` (n bytes) appears inside any stored entry's data.
++static bool ringContains(const uint8_t *needle, size_t n)
++{
++    for (uint32_t i = 0; i < gState.count; i++) {
++        const Entry &e = gState.ring[i];
++        for (size_t off = 0; off + n <= e.len; off++) {
++            if (memcmp(e.data + off, needle, n) == 0)
++                return true;
++        }
++    }
++    return false;
++}
++
++// Marker bytes that must never reach the ring.
++static const uint8_t kKeyMarker[] = {0xC0, 0xDE, 0xFA, 0xCE, 0x5E, 0xC2, 0x37, 0x9B};
++
++// ---------------------------------------------------------------------------
++// Redaction
++// ---------------------------------------------------------------------------
++
++static void testRedactionCommands()
++{
++    reset();
++    // LE Start Encryption (0x2019): 28 parameter bytes, keys inside.
++    uint8_t startEnc[3 + 28] = {0x19, 0x20, 28};
++    memset(startEnc + 3, 0, 28);
++    memcpy(startEnc + 3, kKeyMarker, sizeof(kKeyMarker));
++    recordCommand(gState, 1, startEnc, sizeof(startEnc));
++    CHECK(gState.count == 1);
++    CHECK(last().kind == KindCmd);
++    CHECK(last().len == 3);
++    CHECK(last().origLen == 31);
++    CHECK(!ringContains(kKeyMarker, sizeof(kKeyMarker)));
++
++    // Link Key Request Reply (0x040B): link key in parameters.
++    reset();
++    uint8_t linkKey[3 + 22] = {0x0B, 0x04, 22};
++    memset(linkKey + 3, 0x5A, 22);
++    memcpy(linkKey + 3 + 6, kKeyMarker, sizeof(kKeyMarker));
++    recordCommand(gState, 2, linkKey, sizeof(linkKey));
++    CHECK(last().len == 3);
++    CHECK(!ringContains(kKeyMarker, sizeof(kKeyMarker)));
++
++    // Vendor command 0x3F: only the first 4 parameter bytes survive.
++    reset();
++    uint8_t vendor[3 + 10] = {0x00, 0xFC, 10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
++    recordCommand(gState, 3, vendor, sizeof(vendor));
++    CHECK(last().len == 7);
++    CHECK(last().data[3] == 1 && last().data[6] == 4);
++}
++
++static void testRedactionAcl()
++{
++    // SMP (CID 6): only the code byte. Pairing payload carries key material.
++    reset();
++    uint8_t smp[8 + 1 + 16] = {0x11, 0x00, 0x00, 0x20, 17, 0, 0x06, 0x00, 0x01};
++    memset(smp + 9, 0x77, 16);
++    memcpy(smp + 9, kKeyMarker, sizeof(kKeyMarker));
++    recordAcl(gState, 10, KindAclOut, smp, sizeof(smp));
++    CHECK(last().len == 9);
++    CHECK(last().data[8] == 0x01);
++    CHECK(!ringContains(kKeyMarker, sizeof(kKeyMarker)));
++
++    // Keyboard-like notification (ATT 0x1B): handle only, value never stored.
++    reset();
++    uint8_t notif[8 + 1 + 2 + 8] = {0x40, 0x20, 11, 0, 0x04, 0x00, 0x04, 0x00, 0x1B, 0x0E, 0x00};
++    memset(notif + 11, 0x04, 8);       // HID report bytes
++    memcpy(notif + 11, kKeyMarker, sizeof(kKeyMarker));
++    recordAcl(gState, 11, KindAclIn, notif, sizeof(notif));
++    CHECK(last().len == 11);
++    CHECK(last().data[8] == 0x1B);
++    CHECK(!ringContains(kKeyMarker, sizeof(kKeyMarker)));
++
++    // ATT Write Request with an 8-byte value: value never stored.
++    reset();
++    uint8_t write8[8 + 1 + 2 + 8] = {0x40, 0x20, 11, 0, 0x0B, 0x00, 0x04, 0x00, 0x12, 0x20, 0x00};
++    memcpy(write8 + 11, kKeyMarker, sizeof(kKeyMarker));
++    recordAcl(gState, 12, KindAclOut, write8, sizeof(write8));
++    CHECK(last().len == 11);
++    CHECK(!ringContains(kKeyMarker, sizeof(kKeyMarker)));
++
++    // CCCD write (ATT 0x12, 2-byte value): handle and value are stored.
++    reset();
++    uint8_t cccd[8 + 1 + 2 + 2] = {0x40, 0x20, 7, 0, 0x05, 0x00, 0x04, 0x00, 0x12, 0x2D, 0x00, 0x01, 0x00};
++    recordAcl(gState, 13, KindAclOut, cccd, sizeof(cccd));
++    CHECK(last().len == 13);
++    CHECK(last().data[9] == 0x2D && last().data[11] == 0x01);
++}
++
++// ---------------------------------------------------------------------------
++// Skip rules and allow-lists
++// ---------------------------------------------------------------------------
++
++static void testSkipRules()
++{
++    reset();
++    uint8_t scan[3] = {0x0B, 0x20, 0};
++    recordCommand(gState, 1, scan, 3);
++    scan[0] = 0x0C;
++    recordCommand(gState, 2, scan, 3);
++    scan[0] = 0x41; scan[1] = 0x20;
++    recordCommand(gState, 3, scan, 3);
++    scan[0] = 0x42;
++    recordCommand(gState, 4, scan, 3);
++    CHECK(gState.count == 0);
++    CHECK(gState.skipped == 4);
++
++    // Command Complete for a skipped scan opcode is skipped too.
++    uint8_t cc[6] = {0x0E, 4, 1, 0x0B, 0x20, 0x00};
++    recordEvents(gState, 5, cc, 6);
++    CHECK(gState.count == 0);
++    CHECK(gState.skipped == 5);
++
++    // Number of Completed Packets (0x13).
++    uint8_t ncp[5] = {0x13, 3, 1, 0x40, 0x00};
++    recordEvents(gState, 6, ncp, 5);
++    CHECK(gState.skipped == 6);
++
++    // LE meta subevents 02, 0B, 0D.
++    uint8_t adv[4] = {0x3E, 2, 0x02, 0x00};
++    recordEvents(gState, 7, adv, 4);
++    adv[2] = 0x0B;
++    recordEvents(gState, 8, adv, 4);
++    adv[2] = 0x0D;
++    recordEvents(gState, 9, adv, 4);
++    CHECK(gState.count == 0);
++    CHECK(gState.skipped == 9);
++}
++
++static void testEventStorage()
++{
++    reset();
++    // Command Complete for Reset (0x0C03): ncmd, opcode, status only.
++    uint8_t cc[10] = {0x0E, 8, 1, 0x03, 0x0C, 0x00, 0x11, 0x22, 0x33, 0x44};
++    recordEvents(gState, 1, cc, 10);
++    CHECK(gState.count == 1);
++    CHECK(last().len == 6);
++    CHECK(last().data[2] == 1 && last().data[3] == 0x03 && last().data[5] == 0x00);
++    CHECK(!ringContains((const uint8_t *)"\x11\x22\x33", 3));
++
++    // LE Read Remote Features Complete (3E/04): full event.
++    reset();
++    uint8_t rrf[11] = {0x3E, 9, 0x04, 0x00, 0x40, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05};
++    recordEvents(gState, 2, rrf, 11);
++    CHECK(last().len == 11);
++
++    // LTK Request (3E/05): subevent and handle only.
++    reset();
++    uint8_t ltk[14] = {0x3E, 12, 0x05, 0x40, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9};
++    recordEvents(gState, 3, ltk, 14);
++    CHECK(last().len == 5);
++    CHECK(last().data[3] == 0x40);
++
++    // Disconnection Complete (0x05) keeps all bytes.
++    reset();
++    uint8_t dc[6] = {0x05, 4, 0x00, 0x40, 0x00, 0x13};
++    recordEvents(gState, 4, dc, 6);
++    CHECK(last().len == 6);
++
++    // Unlisted event: header only.
++    reset();
++    uint8_t other[6] = {0x10, 4, 9, 9, 9, 9};
++    recordEvents(gState, 5, other, 6);
++    CHECK(last().len == 2);
++    CHECK(last().data[0] == 0x10 && last().data[1] == 4);
++
++    // Two events in one transfer are both parsed.
++    reset();
++    uint8_t two[4 + 3] = {0x0F, 2, 0x00, 0x01, 0x3E, 1, 0x04};
++    recordEvents(gState, 6, two, sizeof(two));
++    CHECK(gState.count == 2);
++}
++
++// ---------------------------------------------------------------------------
++// ACL: CID rules and continuation fragments
++// ---------------------------------------------------------------------------
++
++static void testAclRules()
++{
++    // LE signalling: connection parameter update request, full packet (16 bytes).
++    reset();
++    uint8_t sig[16] = {0x40, 0x20, 12, 0, 8, 0, 0x05, 0x00,
++                       0x12, 0x01, 8, 0, 0x06, 0x00, 0x0A, 0x00};
++    recordAcl(gState, 1, KindAclIn, sig, sizeof(sig));
++    CHECK(last().len == 16);
++    CHECK(last().data[8] == 0x12);
++
++    // Other CID: header only.
++    reset();
++    uint8_t other[12] = {0x40, 0x20, 8, 0, 4, 0, 0x07, 0x00, 1, 2, 3, 4};
++    recordAcl(gState, 2, KindAclIn, other, sizeof(other));
++    CHECK(last().len == 8);
++
++    // Continuation fragment (PB flag 01): ACL header only, never payload.
++    reset();
++    uint8_t cont[12] = {0x40, 0x10, 8, 0, 9, 9, 9, 9, 9, 9, 9, 9};
++    recordAcl(gState, 3, KindAclIn, cont, sizeof(cont));
++    CHECK(last().len == 4);
++    CHECK(last().origLen == 12);
++
++    // ATT error response: all 5 bytes of the PDU.
++    reset();
++    uint8_t err[8 + 5] = {0x40, 0x20, 8, 0, 4, 0, 0x04, 0x00, 0x01, 0x0A, 0x0E, 0x00, 0x0D};
++    recordAcl(gState, 4, KindAclIn, err, sizeof(err));
++    CHECK(last().len == 13);
++    CHECK(last().data[8] == 0x01 && last().data[12] == 0x0D);
++
++    // SMP is at CID 6 and also uses the full ACL header rules.
++    // Read Request (0x0A): opcode and handle, no value.
++    reset();
++    uint8_t rd[11] = {0x40, 0x20, 3, 0, 3, 0, 0x04, 0x00, 0x0A, 0x03, 0x00};
++    recordAcl(gState, 5, KindAclOut, rd, sizeof(rd));
++    CHECK(last().len == 11);
++}
++
++static void testNotificationCap()
++{
++    reset();
++    uint8_t n[11] = {0x40, 0x20, 7, 0, 3, 0, 0x04, 0x00, 0x1B, 0x0E, 0x00};
++    for (int i = 0; i < 7; i++)
++        recordAcl(gState, (uint64_t)i, KindAclIn, n, sizeof(n));
++    CHECK(gState.count == 5);
++    CHECK(gState.skipped == 2);
++
++    // Outbound traffic on the same handle is not capped.
++    uint8_t w[11] = {0x40, 0x20, 7, 0, 3, 0, 0x04, 0x00, 0x52, 0x0E, 0x00};
++    recordAcl(gState, 100, KindAclOut, w, sizeof(w));
++    CHECK(gState.count == 6);
++
++    // A different ACL handle has its own cap.
++    uint8_t other[11] = {0x41, 0x20, 7, 0, 3, 0, 0x04, 0x00, 0x1B, 0x0E, 0x00};
++    for (int i = 0; i < 5; i++)
++        recordAcl(gState, 200 + i, KindAclIn, other, sizeof(other));
++    CHECK(gState.count == 11);
++    CHECK(gState.skipped == 2);
++
++    // LE Connection Complete (3E/01) for handle 0x0040 resets its count.
++    uint8_t cc[21] = {0x3E, 19, 0x01, 0x00, 0x40, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
++    recordEvents(gState, 300, cc, 21);
++    recordAcl(gState, 301, KindAclIn, n, sizeof(n));
++    CHECK(gState.skipped == 2);   // not capped any more
++    CHECK(gState.count == 11 + 1 + 1);
++}
++
++static void testNotificationCapEnhancedConnection()
++{
++    reset();
++    uint8_t n[11] = {0x40, 0x20, 7, 0, 3, 0, 0x04, 0x00, 0x1B, 0x0E, 0x00};
++    for (int i = 0; i < 6; i++)
++        recordAcl(gState, (uint64_t)i, KindAclIn, n, sizeof(n));
++    CHECK(gState.skipped == 1);
++    // 3E/0A (enhanced connection complete) resets the count too.
++    uint8_t cc[21] = {0x3E, 19, 0x0A, 0x00, 0x40, 0x00};
++    recordEvents(gState, 10, cc, 21);
++    for (int i = 0; i < 5; i++)
++        recordAcl(gState, 20 + i, KindAclIn, n, sizeof(n));
++    CHECK(gState.skipped == 1);
++}
++
++// ---------------------------------------------------------------------------
++// Truncated and malformed input
++// ---------------------------------------------------------------------------
++
++static void testMalformed()
++{
++    reset();
++    recordCommand(gState, 1, nullptr, 10);
++    recordCommand(gState, 1, nullptr, 0);
++    recordEvents(gState, 1, nullptr, 10);
++    recordAcl(gState, 1, KindAclIn, nullptr, 10);
++    CHECK(gState.count == 0);
++
++    // Partial command header.
++    uint8_t c1[2] = {0x06, 0x04};
++    recordCommand(gState, 2, c1, 2);
++    CHECK(gState.count == 1 && last().len == 2);
++
++    // Command whose plen claims more than the bytes available.
++    reset();
++    uint8_t c2[5] = {0x06, 0x04, 0xFF, 1, 2};
++    recordCommand(gState, 3, c2, 5);
++    CHECK(last().len == 5);
++    CHECK(last().origLen == 0x102);
++
++    // Event whose plen claims 255 with 3 bytes available.
++    reset();
++    uint8_t e1[3] = {0x0F, 0xFF, 0x00};
++    recordEvents(gState, 4, e1, 3);
++    CHECK(gState.count == 1);
++    CHECK(last().len == 3);
++    CHECK(last().origLen == 257);
++
++    // Event code only, no plen.
++    reset();
++    uint8_t e2[1] = {0x3E};
++    recordEvents(gState, 5, e2, 1);
++    CHECK(gState.count == 0);
++
++    // LE meta with no subevent byte.
++    reset();
++    uint8_t e3[2] = {0x3E, 0x00};
++    recordEvents(gState, 6, e3, 2);
++    CHECK(gState.count == 1 && last().len == 2);
++
++    // ACL with 1..7 bytes available: never reads past avail.
++    for (size_t k = 1; k < 8; k++) {
++        reset();
++        uint8_t a[8] = {0x40, 0x20, 4, 0, 4, 0, 0x04, 0x00};
++        recordAcl(gState, 7, KindAclIn, a, k);
++        CHECK(gState.count == 1);
++        CHECK(last().len == k);
++    }
++
++    // ATT PDU truncated before the attribute handle.
++    reset();
++    uint8_t t[10] = {0x40, 0x20, 2, 0, 2, 0, 0x04, 0x00, 0x12, 0x01};
++    recordAcl(gState, 8, KindAclOut, t, sizeof(t));
++    CHECK(last().len == 9);
++
++    // Write Request with the CCCD length but truncated value bytes.
++    reset();
++    uint8_t t2[12] = {0x40, 0x20, 5, 0, 5, 0, 0x04, 0x00, 0x12, 0x2D, 0x00, 0x01};
++    recordAcl(gState, 9, KindAclOut, t2, sizeof(t2));
++    CHECK(last().len == 11);
++}
++
++// ---------------------------------------------------------------------------
++// Ring wrap and snapshot
++// ---------------------------------------------------------------------------
++
++static void testRingWrap()
++{
++    reset();
++    uint8_t c[3] = {0x0C, 0x03, 0x00};
++    for (uint64_t i = 0; i < RingEntries + 52; i++)
++        recordCommand(gState, i, c, 3);
++    CHECK(gState.count == RingEntries);
++    CHECK(gState.dropped == 52);
++    CHECK(gState.head == 52);
++
++    static State snap;
++    snapshot(gState, snap);
++    CHECK(snap.count == RingEntries);
++    CHECK(snap.ring[0].timestamp == 52);
++    CHECK(snap.ring[RingEntries - 1].timestamp == RingEntries + 51);
++    CHECK(snap.dropped == 52);
++}
++
++// ---------------------------------------------------------------------------
++// Formatting
++// ---------------------------------------------------------------------------
++
++static void testFormatting()
++{
++    reset();
++    uint8_t c[6] = {0x06, 0x04, 0x03, 0x40, 0x00, 0x13};
++    recordCommand(gState, 123456789, c, 6);
++    char line[128];
++    size_t n = formatEntry(line, sizeof(line), gState.ring[0]);
++    CHECK(n > 0);
++    CHECK(strcmp(line, "123456789 CMD 6 060403400013\n") == 0);
++
++    char tr[64];
++    size_t tn = formatTrailer(tr, sizeof(tr), 7, 9);
++    CHECK(tn == strlen("dropped=7 skipped=9\n"));
++    CHECK(strcmp(tr, "dropped=7 skipped=9\n") == 0);
++
++    // Kinds and origLen.
++    CHECK(strcmp(kindName(KindEvt), "EVT") == 0);
++    CHECK(strcmp(kindName(KindAclIn), "ACL_IN") == 0);
++    CHECK(strcmp(kindName(KindAclOut), "ACL_OUT") == 0);
++
++    // Tiny buffers: never overflow, always NUL terminated.
++    char tiny[6];
++    memset(tiny, 'X', sizeof(tiny));
++    formatEntry(tiny, sizeof(tiny), gState.ring[0]);
++    CHECK(tiny[sizeof(tiny) - 1] == 0);
++    char zero[1];
++    CHECK(formatEntry(zero, 0, gState.ring[0]) == 0);
++    CHECK(formatTrailer(zero, 0, 1, 1) == 0);
++}
++
++static void testEntrySize()
++{
++    CHECK(sizeof(Entry) == 32);
++}
++
++int main()
++{
++    testEntrySize();
++    testRedactionCommands();
++    testRedactionAcl();
++    testSkipRules();
++    testEventStorage();
++    testAclRules();
++    testNotificationCap();
++    testNotificationCapEnhancedConnection();
++    testMalformed();
++    testRingWrap();
++    testFormatting();
++    printf("hcitrace tests: %d checks, %d failures\n", gChecks, gFailures);
++    return gFailures == 0 ? 0 : 1;
++}
+diff --git a/bluetooth/tests/run-hcitrace-tests.sh b/bluetooth/tests/run-hcitrace-tests.sh
+new file mode 100644
+index 0000000..4d9abff
+--- /dev/null
++++ b/bluetooth/tests/run-hcitrace-tests.sh
+@@ -0,0 +1,20 @@
++#!/bin/sh
++# Builds and runs the userland tests with AddressSanitizer and UBSan:
++#   hcitrace_test.cpp : HCI/ATT trace ring (diag build content; the header does not depend on MTKBT_DIAG)
++#   connack_test.cpp  : L2CAP Connection Parameter Update Response predicate (both builds)
++# connack is also compiled with -DMTKBT_DIAG=0 and =1 to show the switch does not change it.
++# Usage: sh bluetooth/tests/run-hcitrace-tests.sh [output-dir]
++set -eu
++here="$(cd "$(dirname "$0")" && pwd)"
++out="${1:-${TMPDIR:-/tmp}/hcitrace-tests.$$}"
++mkdir -p "$out"
++clangxx="$(xcrun -f clang++)"
++sdk="$(xcrun --show-sdk-path)"
++flags="-isysroot $sdk -std=c++14 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -Wno-unused-parameter"
++export ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
++"$clangxx" $flags "$here/hcitrace_test.cpp" -o "$out/hcitrace_test"
++"$out/hcitrace_test"
++for m in 0 1; do
++    "$clangxx" $flags -DMTKBT_DIAG=$m "$here/connack_test.cpp" -o "$out/connack_test_$m"
++    "$out/connack_test_$m"
++done
